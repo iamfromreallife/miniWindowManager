@@ -43,6 +43,8 @@ The compiled binaries will be available in the `release` folder.
 
 <img width="847" height="1104" alt="Captura de ecrã 2026-12-06 143440" src="https://github.com/user-attachments/assets/6e1841ad-fb97-432b-87fa-d58f8b14b2ea" />
 
+<img width="795" height="729" alt="Captura de ecrã 2026-12-06 193158" src="https://github.com/user-attachments/assets/7103edb1-433b-465e-a1ab-27486f5ab117" />
+
 <img width="854" height="663" alt="Captura de ecrã 2026-12-06 143452" src="https://github.com/user-attachments/assets/c5b0b040-f956-4299-a149-cf3ce2dd48bc" />
 
 <img width="611" height="505" alt="Captura de ecrã 2026-12-06 143500" src="https://github.com/user-attachments/assets/9111b0f6-cf88-4a40-a1ec-f7930f1d49b6" />
