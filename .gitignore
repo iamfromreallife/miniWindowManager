@@ -1,0 +1,21 @@
+# Build products
+/build/
+/release/
+/out/
+/cmake-build-*/
+/.vs/
+/msvc/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.exe
+*.dll
+
+# Local configuration and icon cache (any directory)
+miniWindowManager.json
+miniWindowManager.json.tmp
+Icon Cache/
+*.log

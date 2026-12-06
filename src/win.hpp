@@ -1,0 +1,119 @@
+#pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <wtsapi32.h>
+#include <wrl/client.h>
+#include <string>
+#include <filesystem>
+#include <functional>
+#include <unordered_map>
+#include <set>
+#include <deque>
+#include "core.hpp"
+#include "startup_policy.hpp"
+namespace mwm {
+// Use Windows' configured message font, at the actual monitor DPI.
+inline LOGFONTW systemLogFont(UINT dpi,int weight=FW_DONTCARE){
+    NONCLIENTMETRICSW n{};n.cbSize=sizeof n;
+    if(!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS,sizeof n,&n,0,dpi)){
+        if(SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,sizeof n,&n,0))n.lfMessageFont.lfHeight=MulDiv(n.lfMessageFont.lfHeight,dpi,GetDpiForSystem());
+        else {n.lfMessageFont.lfHeight=-MulDiv(9,dpi,72);n.lfMessageFont.lfWeight=FW_NORMAL;n.lfMessageFont.lfCharSet=DEFAULT_CHARSET;wcscpy_s(n.lfMessageFont.lfFaceName,L"Segoe UI");}
+    }
+    auto f=n.lfMessageFont;
+    HIGHCONTRASTW hc{sizeof hc};
+    if(!(SystemParametersInfoW(SPI_GETHIGHCONTRAST,sizeof hc,&hc,0)&&(hc.dwFlags&HCF_HIGHCONTRASTON))){
+        // miniGestures uses Segoe UI 12 DIP and CLEARTYPE_QUALITY.
+        f.lfHeight=-MulDiv(12,dpi,96);f.lfWidth=0;f.lfWeight=FW_NORMAL;f.lfQuality=CLEARTYPE_QUALITY;wcscpy_s(f.lfFaceName,L"Segoe UI");
+    }
+    if(weight!=FW_DONTCARE)f.lfWeight=weight;return f;
+}
+inline HFONT uiFont(UINT dpi,int weight=FW_DONTCARE){auto f=systemLogFont(dpi,weight);return CreateFontIndirectW(&f);}
+inline bool rememberDialogPlacement(HWND h,Fields& options,const std::string& prefix,bool outerSize=false){
+    if(!h||IsIconic(h)||IsZoomed(h))return false;
+    RECT outer{},client{};const UINT dpi=GetDpiForWindow(h);
+    if(!dpi||!GetWindowRect(h,&outer)||!GetClientRect(h,&client)||client.right<=0||client.bottom<=0)return false;
+    const int values[]={static_cast<int>(outer.left),static_cast<int>(outer.top),
+                        MulDiv(outerSize?outer.right-outer.left:client.right,96,dpi),
+                        MulDiv(outerSize?outer.bottom-outer.top:client.bottom,96,dpi)};
+    const char* keys[]={".x",".y",".width",".height"};bool changed=false;
+    for(int i=0;i<4;++i){const auto key=prefix+keys[i],value=std::to_string(values[i]);
+        if(get(options,key)!=value){options[key]=value;changed=true;}}
+    return changed;
+}
+
+
+std::wstring wide(const std::string&);
+std::string narrow(const std::wstring&);
+std::filesystem::path configPath();
+std::vector<uint8_t> readFile(const std::filesystem::path&);
+void saveFile(const std::filesystem::path&,const std::string&);
+struct WindowInfo { HWND hwnd{}; DWORD pid{}; uint64_t born{}; std::wstring title,cls,path; RECT rect{}; UINT state{}; LONG_PTR style{}; };
+inline constexpr wchar_t profileSettingsClass[]=L"mwm.ProfileSettings";
+inline constexpr const wchar_t* appWindowClasses[]={
+    L"miniWindowManager.Main",L"miniWindowManager.Settings",profileSettingsClass,L"mwm.RuleEditor",L"mwm.editor",
+};
+bool isAppWindow(HWND);
+bool isRuleTarget(HWND);
+int appWindowShowMode(HWND,int normal);
+WindowInfo inspect(HWND);
+std::vector<WindowInfo> enumerate();
+bool matches(const Fields&,const WindowInfo&);
+bool canRunRule(const Fields&);
+constexpr UINT ENGINE_DISPATCH=WM_APP+47;
+void resetVirtualDesktops();
+int virtualDesktopCount();
+std::vector<GUID> virtualDesktopIds();
+std::wstring virtualDesktopDiagnostics();
+std::wstring virtualDesktopLastMove();
+int windowDesktopIndex(HWND);
+int currentVirtualDesktopIndex();
+HRESULT switchVirtualDesktop(int);
+int windowDesktopTarget(HWND);
+bool windowHasDesktop(HWND);
+bool windowOnCurrentDesktop(HWND);
+HRESULT placeVirtualDesktop(HWND,int);
+bool maximizeBackgroundWindow(HWND);
+struct Engine;
+void publishPrePlacement(Engine&);
+void heartbeatPrePlacement();
+void invalidateFirstOwnership();
+void syncFirstOwnership(const Engine&,bool complete=true);
+startup::FirstAdmission tryFirstOwnership(const Engine&,size_t,HWND);
+void stopPrePlacement();
+void publishSavedPositions(const Engine&);
+void stopSavedPositions();
+void observeSavedPositionMove(Engine&,HWND,bool start);
+void refreshSavedPositionSample(HWND);
+void pollSavedPositions(Engine&);
+std::wstring savedPositionDiagnostics();
+std::wstring prePlacementDiagnostics();
+enum class RuleEditorMode { Edit, Create, Defaults };
+bool editRuleDialog(HWND,Fields&,RuleEditorMode,const Profile&);
+void configureRuleEditor(Fields&,std::function<void()> save);
+bool attachWindowTargetDrag(HWND,std::function<void(const WindowInfo&)>,std::function<void(bool)>,std::function<void()> clicked={});
+bool cancelWindowTargetDrag(HWND);
+std::string unsupported(const Fields&);
+Fields capture(const WindowInfo&);
+struct Engine {
+ HWND host{}; Config* config{}; size_t active{}; bool enabled=true,readOnly=false; std::vector<HWINEVENTHOOK> hooks;
+ enum class Visibility { Visible, Hidden, Reopening };
+ struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{};};
+ std::unordered_map<HWND,Track> track;std::unordered_map<HWND,ULONGLONG> minimizing;
+ struct Lifecycle { DWORD pid{};uint64_t born{};std::string ruleId;int desktop=-1;bool openPending{},closed{}; };
+ std::unordered_map<HWND,Lifecycle> lifecycle;
+ std::vector<Lifecycle> closing;
+ void observeLifecycle(const WindowInfo&,const Fields&);void finishLifecycle(HWND);void pollLifecycle();
+ void runCloseCommands(const Lifecycle&);
+ void queueLifecycleClose(HWND,bool removed=false);
+ void runWindowCommands(const Fields&,const std::string&,int);
+ std::unordered_map<HWND,std::pair<WindowInfo,LONG_PTR>> styles;
+ std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown;bool dispatching=false,posted=false; ULONGLONG nextReconcile{};
+ bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);void apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false);void restoreStyles();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();
+};
+}
