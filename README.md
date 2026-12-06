@@ -39,3 +39,18 @@ The application is fully portable and stores its configuration locally. A fresh 
 Download the source code and run `compile.bat` using Microsoft Visual C++ and the Windows SDK. Alternatively, use `compile-portable.bat` with a portable MSVC toolchain in the local `msvc` folder, or pass its path as the first argument.
 
 The compiled binaries will be available in the `release` folder.
+
+
+<img width="847" height="1104" alt="Captura de ecrã 2026-12-06 143440" src="https://github.com/user-attachments/assets/6e1841ad-fb97-432b-87fa-d58f8b14b2ea" />
+
+<img width="854" height="663" alt="Captura de ecrã 2026-12-06 143452" src="https://github.com/user-attachments/assets/c5b0b040-f956-4299-a149-cf3ce2dd48bc" />
+
+<img width="611" height="505" alt="Captura de ecrã 2026-12-06 143500" src="https://github.com/user-attachments/assets/9111b0f6-cf88-4a40-a1ec-f7930f1d49b6" />
+
+<img width="665" height="453" alt="Captura de ecrã 2026-12-06 143509" src="https://github.com/user-attachments/assets/6e3bf9d6-b59a-4c37-b6d6-7f3c251aec9f" />
+
+<img width="831" height="1098" alt="Captura de ecrã 2026-12-06 143517" src="https://github.com/user-attachments/assets/2c435b91-2082-448e-9086-f16d2a8c4bec" />
+
+
+
+
