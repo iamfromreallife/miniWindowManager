@@ -1,4 +1,5 @@
 #include "win.hpp"
+#include "display_targets.hpp"
 #include "placement_shared.hpp"
 #include "../resources/profile_settings.h"
 #include "localization.hpp"
@@ -40,7 +41,7 @@ constexpr UINT flashInterval=160;
 LRESULT CALLBACK profileEditProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 LRESULT CALLBACK ruleRenameProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 constexpr int IDC_PROFILE_MORE=206, PROFILE_FIRST=1000, PROFILE_LIMIT=60000;
-constexpr wchar_t appVersion[]=L"v0.1.98";
+constexpr wchar_t appVersion[]=L"v0.1.100";
 
 HWND screenCaptureHost{};
 bool printScreenHeld=false;
@@ -280,7 +281,7 @@ INT_PTR CALLBACK profileSettingsProc(HWND window,UINT message,WPARAM w,LPARAM l)
         {IDC_PROFILE_APP_START,"trigger.appStart"},
         {IDC_PROFILE_LOGON,"trigger.logon"},{IDC_PROFILE_UNLOCK,"trigger.unlock"},
         {IDC_PROFILE_RESUME,"trigger.resume"},{IDC_PROFILE_DISPLAY_ON,"trigger.displayOn"},
-        {IDC_PROFILE_DISPLAY_CHANGE,"trigger.displayChange"},
+        {IDC_PROFILE_WAIT_DISPLAYS,"trigger.waitDisplays"},{IDC_PROFILE_DISPLAY_CHANGE,"trigger.displayChange"},
     };
     if(message==WM_INITDIALOG){
         auto& draft=*reinterpret_cast<ProfileSettingsDraft*>(l);
@@ -344,7 +345,8 @@ struct App {
     HPOWERNOTIFY displayNotification{};
     HHOOK screenCaptureHook{};
     DWORD lastDisplayState=MAXDWORD;
-    ULONGLONG lastProfileTrigger{};
+    ULONGLONG lastProfileTrigger{},nextDisplayPoll{};
+    displays::WakeWait displayWait;
     size_t editingTab=SIZE_MAX; bool sizingColumns=false, closingProfileEdit=false;
     HINSTANCE inst{}; UINT taskbar{}; HICON icon{},lightIcon{},darkIcon{}; HANDLE mutex{}; HFONT ui{}, tabBold{}, ruleBold{};
     bool readOnly=false, initializing=true, refreshing=false, refreshPosted=false,quitting=false;
@@ -651,8 +653,35 @@ struct App {
     void hideMainWindow(){finishBodyColumnResize(false);cancelRuleDrag();finishProfileRename(true);ShowWindow(h,SW_HIDE);}
     void toggleMainWindow(){if(IsWindowVisible(h)&&!IsIconic(h))hideMainWindow();else show();}
     void pauseRestore(){engine.enabled=false;engine.restoreStyles();save();tray(false);say(tr(L"Engine suspended; window styles restored."));}
+    bool waitForDisplays() const {
+        return engine.config&&engine.enabled&&!readOnly&&num(engine.profile().options,"bGenEnabled",1)&&num(engine.profile().options,"trigger.waitDisplays");
+    }
+    void beginDisplayWait(bool waking){
+        if(!waitForDisplays())return;
+        const auto now=GetTickCount64();
+        if(displayWait.settled.empty())displayWait.observe(currentDisplayLayout(),now);
+        displayWait.begin(now,waking);
+        if(!engine.displayHold){engine.displayHold=true;engine.note(L"Waiting for displays to return and stabilize");publishPrePlacement(engine);}
+        nextDisplayPoll=0;
+    }
+    void pollDisplayWait(){
+        const auto now=GetTickCount64();if(now<nextDisplayPoll)return;
+        nextDisplayPoll=now+(displayWait.holding?250:1000);
+        if(!waitForDisplays()&&!displayWait.holding)return;
+        if(displayWait.holding&&!waitForDisplays()){
+            displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;publishPrePlacement(engine);return;
+        }
+        displayWait.observe(currentDisplayLayout(),now);
+        if(!displayWait.ready(now))return;
+        const bool timeout=displayWait.timedOut(now),reapply=displayWait.requested||engine.displayExecutePending;
+        displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;engine.moveEnded.clear();
+        engine.note(timeout?L"Display wait timed out; unavailable explicit destinations remain deferred":L"Display layout stabilized");
+        if(reapply){lastProfileTrigger=now;engine.execute(true);refreshLiveRules(true);}
+        else{publishPrePlacement(engine);engine.wake();}
+    }
     void runProfileTrigger(const char* setting,const wchar_t* reason){
         if(!engine.config||!engine.enabled||readOnly||!num(profile().options,"bGenEnabled",1)||!num(profile().options,setting))return;
+        if(engine.displayHold){displayWait.requested=true;return;}
         const auto now=GetTickCount64();
         if(lastProfileTrigger&&now-lastProfileTrigger<500)return;
         lastProfileTrigger=now;
@@ -661,7 +690,7 @@ struct App {
         refreshLiveRules(true);
     }
     bool permitted(){if(!readOnly)return true;say(tr(L"Read-only recovery mode: original configuration protected."));return false;}
-    void activate(size_t n){if(n>=c.profiles.size())return;pendingCategorySelection=0;cancelRuleDrag();clearRuleFlashes();cancelRename();if(searchEdit)SetWindowTextW(searchEdit,L"");renderedProfile=SIZE_MAX;engine.switchProfile(n);engine.execute(true);sel=-1;save();invalidate();say(tr(L"Active profile: ")+wide(get(profile().options,"szGenName")));}
+    void activate(size_t n){if(n>=c.profiles.size())return;pendingCategorySelection=0;cancelRuleDrag();clearRuleFlashes();cancelRename();if(searchEdit)SetWindowTextW(searchEdit,L"");renderedProfile=SIZE_MAX;engine.switchProfile(n);if(engine.displayHold&&!waitForDisplays()){displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;}if(!engine.displayHold&&waitForDisplays()){displayWait={};displayWait.observe(currentDisplayLayout(),GetTickCount64());if(lastDisplayState==0)beginDisplayWait(false);}engine.execute(true);sel=-1;save();invalidate();say(tr(L"Active profile: ")+wide(get(profile().options,"szGenName")));}
 
     void addProfile(HWND parent){
         if(!permitted())return;
@@ -719,7 +748,7 @@ struct App {
         if(DialogBoxParamW(inst,MAKEINTRESOURCEW(IDD_PROFILE_SETTINGS),h,profileSettingsProc,reinterpret_cast<LPARAM>(&draft))!=IDOK)return;
         if(c.profiles.size()!=count||get(c.profiles[index].options,"szGenName")!=name)return;
         for(auto& [key,value]:draft.options)if(key.starts_with("trigger.")||key.starts_with("default."))c.profiles[index].options[key]=std::move(value);
-        save();say(tr(L"Profile settings saved."));
+        save();if(index==engine.active){if(waitForDisplays()&&!engine.displayHold){displayWait={};displayWait.observe(currentDisplayLayout(),GetTickCount64());if(lastDisplayState==0)beginDisplayWait(false);}nextDisplayPoll=0;pollDisplayWait();}say(tr(L"Profile settings saved."));
     }
     void profileContext(POINT pt){
         size_t idx=engine.active;
@@ -824,6 +853,7 @@ struct App {
             const auto captured=capture(*target);
             for(const auto* key:{"name","caption","wndclss","program","cmpprogram","x","y","w","h",
                                 "moveto","sizeto","movetomode","sizetomode"})f[key]=get(captured,key);
+            captureDisplayPosition(f,captured);
             f["cmpcaption"]=target->title.empty()?"0":"1";
             f["cmpwndclss"]=target->cls.empty()?"0":"1";
             f["notcaption"]=f["notwndclss"]=f["notprogram"]="0";
@@ -865,6 +895,7 @@ struct App {
         const auto geometry=capture(window);
         for(const auto* key:{"x","y","w","h","moveto","sizeto","movetomode","sizetomode"})
             (*rule)[key]=get(geometry,key);
+        captureDisplayPosition(*rule,geometry);
         (*rule)["offmode"]="0";
         if(!engine.persist()){
             *rule=std::move(previous);
@@ -2800,7 +2831,7 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
             ))return -1;
             if(!app.tabs||!app.settingsBtn||!app.list||!app.statusBar||!app.profileMore||!app.searchEdit||!app.newRuleBtn)return -1;
             app.updateFonts(GetDpiForWindow(h));SendMessageW(app.searchEdit,EM_SETCUEBANNER,TRUE,(LPARAM)tr(L"Search rules"));app.layoutChildControls();app.theme();
-            app.engine.readOnly=app.readOnly; app.engine.start(h,&app.c); if(app.readOnly)app.engine.enabled=false; app.tray(true);
+            app.engine.readOnly=app.readOnly; app.engine.start(h,&app.c); if(app.waitForDisplays())app.displayWait.observe(currentDisplayLayout(),GetTickCount64()); if(app.readOnly)app.engine.enabled=false; app.tray(true);
             app.updateScreenCaptureHook();
             WTSRegisterSessionNotification(h,NOTIFY_FOR_THIS_SESSION);
             app.displayNotification=RegisterPowerSettingNotification(h,&GUID_CONSOLE_DISPLAY_STATE,DEVICE_NOTIFY_WINDOW_HANDLE);
@@ -2870,13 +2901,24 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         case WM_TIMER:
             if(w==RULE_DRAG_TIMER){app.animateRuleDrag();return 0;}
             if(w==RULE_FLASH_TIMER){app.advanceRuleFlashes();return 0;}
-            if(w==1){ app.engine.tick();app.refreshLiveRules(); }
+            if(w==1){ app.pollDisplayWait();app.engine.tick();app.refreshLiveRules(); }
             return 0;
         case WM_HOTKEY:{ auto f=GetForegroundWindow(); switch(w){ case HK_OPEN: app.show(); break; case HK_CAPTURE: if(app.permitted())app.engine.remember(f); break; case HK_RESTORE: app.pauseRestore(); break; case HK_PAUSE: app.toggle(); break; } app.invalidate(); return 0; }
         case WM_DISPLAYCHANGE:
+            if(app.waitForDisplays()){
+                // A DisplayPort disconnect can be reported before the power
+                // notification. Compare against the last stable topology.
+                const auto current=currentDisplayLayout();
+                if(app.engine.displayHold||app.lastDisplayState==0||
+                   (!app.displayWait.settled.empty()&&!displays::includes(current,app.displayWait.settled)))
+                    app.beginDisplayWait(app.lastDisplayState!=0);
+                app.displayWait.observe(current,GetTickCount64());
+            }
             publishPrePlacement(app.engine);app.runProfileTrigger("trigger.displayChange",tr(L"a display change"));return 0;
         case WM_POWERBROADCAST:
-            if(w==PBT_APMRESUMEAUTOMATIC)app.runProfileTrigger("trigger.resume",tr(L"resuming from sleep"));
+            if(w==PBT_APMSUSPEND){app.beginDisplayWait(false);if(app.displayWait.holding)app.displayWait.awake=false;}
+            if(w==PBT_APMRESUMEAUTOMATIC){app.beginDisplayWait(true);app.runProfileTrigger("trigger.resume",tr(L"resuming from sleep"));}
+            if(w==PBT_APMRESUMESUSPEND&&app.engine.displayHold)app.beginDisplayWait(true);
             if(w==PBT_POWERSETTINGCHANGE&&l){
                 const auto& power=*reinterpret_cast<const POWERBROADCAST_SETTING*>(l);
                 DWORD displayState=0;
@@ -2884,7 +2926,8 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
                     std::memcpy(&displayState,power.Data,sizeof displayState);
                     const auto previous=app.lastDisplayState;
                     app.lastDisplayState=displayState;
-                    if(displayState==1&&previous!=1&&previous!=MAXDWORD)app.runProfileTrigger("trigger.displayOn",tr(L"the display waking up"));
+                    if(displayState==0){app.beginDisplayWait(false);if(app.displayWait.holding)app.displayWait.awake=false;}
+                    if(displayState==1&&previous!=1&&(previous!=MAXDWORD||app.engine.displayHold)){app.beginDisplayWait(true);app.runProfileTrigger("trigger.displayOn",tr(L"the display waking up"));}
                 }
             }
             return TRUE;

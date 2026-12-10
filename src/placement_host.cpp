@@ -1,4 +1,5 @@
 #include "win.hpp"
+#include "display_targets.hpp"
 #include "placement_shared.hpp"
 #include "first_ownership.hpp"
 #include "hook_runtime.hpp"
@@ -128,6 +129,7 @@ void publishExplorerSavedPosition(const std::vector<Rule>& rows){
 }
 }
 void publishPrePlacement(Engine& en) try {
+ if(en.displayHold){stopSavedPositions();explorerSavedPosition.stop();stopHeartbeat();clearFirst();if(snap&&snap->count){begin();snap->count=0;++snap->revision;setHeartbeat(snap,0);end();}return;}
  if(!en.host||!en.config||en.readOnly||!en.enabled||!num(en.config->options,"prePlacement",1)||!num(en.profile().options,"bGenEnabled",1)){disable();return;}
  if(releasePending&&!disable()){en.note(L"Placement hook cleanup pending; using WinEvent fallback");return;}
  if(!snap){mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Snapshot),mappingName);if(!mapping)return; if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(mapping);mapping=nullptr;return;}snap=static_cast<Snapshot*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,sizeof(Snapshot)));if(!snap){CloseHandle(mapping);mapping=nullptr;return;}snap->version=magic;snap->owner=GetCurrentProcessId();}
@@ -145,6 +147,8 @@ void publishPrePlacement(Engine& en) try {
   if(r.mainMode>3||r.mainMode<-1)r.pendingConditions|=PredicateData;
   if(num(f,"imatchvdesk"))r.pendingConditions|=DesktopData;
   if(num(f,"tdelay"))r.pendingConditions|=DelayData;
+  // Explicit monitor placement is resolved against live physical identities by the host.
+  if(explicitDisplay(f))r.pendingConditions|=PlacementData;
   if(num(f,"moveto")&&num(f,"offmode"))r.pendingConditions|=PlacementData;
   r.matchState=num(f,"matchstate")?num(f,"matchstatemode"):-1;
   if(num(f,"ignifex"))r.firstLimit=std::max(1,num(f,"ignifexnum",1));
@@ -177,7 +181,7 @@ void publishPrePlacement(Engine& en) try {
   if(runtime.complete()){en.note(L"Pre-creation placement hooks active (x64); reused runtime cache: "+shadowDir.wstring());startHeartbeat(en);}
   else{en.note(L"Pre-creation hook registration failed (Windows error "+std::to_wstring(hookError)+L"); using WinEvent fallback");releasePending=hook||messageHook;}
  }
- if(hook&&messageHook)startHookHelper(en);
+ if(hook&&messageHook){startHookHelper(en);startHeartbeat(en);}
  if(hook&&messageHook){publishExplorerSavedPosition(rows);publishSavedPositions(en);}
 }
 catch(const std::exception&){disable();en.note(L"Pre-creation snapshot unavailable; using WinEvent fallback");}

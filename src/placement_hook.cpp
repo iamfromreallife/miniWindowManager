@@ -9,6 +9,26 @@
 #include <shobjidl.h>
 using namespace mwm::pre;
 namespace {
+// Win32 last-error belongs to the calling thread, not to this injected DLL.
+// Preserve it around our own work and before handing control to other hooks.
+struct LastErrorScope {
+ DWORD value=GetLastError();
+ ~LastErrorScope(){SetLastError(value);}
+ void restore() const noexcept {SetLastError(value);}
+ LRESULT next(int code,WPARAM wp,LPARAM lp) const {
+  restore();return CallNextHookEx(nullptr,code,wp,lp);
+ }
+};
+bool bypassProcess(){
+ // Cached once per DLL lifetime, no per-message process queries or allocations.
+ static const bool bypass=[] {
+  wchar_t path[32768];
+  const DWORD n=GetModuleFileNameW(nullptr,path,ARRAYSIZE(path));
+  // If identity is unavailable, do not modify an unknown process.
+  return !n||n>=ARRAYSIZE(path)||mwm::startup::unmanagedExecutable(std::wstring_view(path,n));
+ }();
+ return bypass;
+}
 struct Recent {
  HWND hwnd;
  ULONGLONG time,visibleSince,maximizedAt;
@@ -338,6 +358,7 @@ void keepWindowPosInBackground(HWND window,LPARAM lp){__try{
  if(const auto guard=desktopGuard(window);guard&&!mouseOnGuardedWindow(guard))pos->flags|=SWP_NOACTIVATE;
  }__except(EXCEPTION_EXECUTE_HANDLER){}}
 LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref){
+ LastErrorScope lastError;
  ++subclassDepth;
  // Never make a persistent callback out of the startup handler. Timeout,
  // minimization, user dragging, destruction and host shutdown all detach it.
@@ -356,7 +377,9 @@ LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
   beforeShow=editProposedGeometry(h,lp,*entry,false);
  }
  if(msg==WM_WINDOWPOSCHANGING)keepWindowPosInBackground(h,lp);
+ lastError.restore();
  LRESULT result=ownTimer?0:DefSubclassProc(h,msg,wp,lp);
+ if(!ownTimer)lastError.value=GetLastError();
  if(!detach&&msg==WM_WINDOWPOSCHANGING&&!correcting&&IsWindow(h)&&hasSubclass(h)){
    // Let the application finish editing its proposal, then change only geometry.
    // In particular, preserve SWP_SHOWWINDOW so Windows presents and animates the
@@ -462,7 +485,9 @@ bool handleReopening(const CWPRETSTRUCT& message){__try{
 
 }
 extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPARAM wp,LPARAM lp){
- if(code>=0)drainSubclassRefs();
+ LastErrorScope lastError;
+ if(code<0||bypassProcess())return lastError.next(code,wp,lp);
+ drainSubclassRefs();
  auto h=reinterpret_cast<HWND>(wp);
  if(code==HCBT_ACTIVATE&&shouldKeepDesktop(h,lp)){reportDesktop(3);return 1;}
  if(code==HCBT_MINMAX&&!correcting&&(LOWORD(lp)==SW_RESTORE||LOWORD(lp)==SW_SHOWNORMAL||LOWORD(lp)==SW_SHOWNOACTIVATE)&&
@@ -503,11 +528,13 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPAR
    }
   }
  }
- return CallNextHookEx(nullptr,code,wp,lp);
+ return lastError.next(code,wp,lp);
 }
 
 extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,WPARAM wp,LPARAM lp){
- if(code>=0)drainSubclassRefs();
+ LastErrorScope lastError;
+ if(code<0||bypassProcess())return lastError.next(code,wp,lp);
+ drainSubclassRefs();
  if(code==HC_ACTION&&lp&&!correcting){auto data=reinterpret_cast<const CWPRETSTRUCT*>(lp);
   if(data->message==WM_NCCREATE||data->message==WM_CREATE||data->message==WM_SETTEXT||data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW||data->message==WM_ENTERSIZEMOVE||data->message==WM_NCDESTROY){
    DWORD pid=0;auto tid=GetWindowThreadProcessId(data->hwnd,&pid);
@@ -517,7 +544,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
      if(data->message==WM_NCDESTROY)forgetHidden(data->hwnd);
     }
     else {
-     if(handleReopening(*data))return CallNextHookEx(nullptr,code,wp,lp);
+     if(handleReopening(*data))return lastError.next(code,wp,lp);
      // A cold Explorer GUI thread can miss the creation match. Recover only
      // during a successful real WM_CREATE, never on an ordinary existing window.
      if(data->message==WM_CREATE&&!pendingEntry(data->hwnd,true)&&explorerClass(data->hwnd)&&IsWindowUnicode(data->hwnd)&&!(GetWindowLongPtrW(data->hwnd,GWL_STYLE)&WS_CHILD)){
@@ -530,7 +557,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
       entry->browser=chromiumClass(data->hwnd);entry->explorer=explorerClass(data->hwnd);
       // Some apps show their top-level window inside WM_CREATE itself.
       attachExplorerSubclass(data->hwnd,entry);
-      if(data->message==WM_NCCREATE)return CallNextHookEx(nullptr,code,wp,lp);
+      if(data->message==WM_NCCREATE)return lastError.next(code,wp,lp);
      }
      if(entry->created){
       bool visible=IsWindowVisible(data->hwnd)!=FALSE;
@@ -542,10 +569,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
       // exhausted. Run only on a real caption update, with a bounded lifetime.
       if(visible&&((entry->browser&&(data->message==WM_SETTEXT||(entry->matchedRule==capacity&&(data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW))))||(!isExplorer&&entry->matchedRule==capacity&&data->message==WM_SETTEXT))){
        if(entry->visibleCorrections<3){correcting=true;bool explorer=false;auto outcome=guardedCorrection(data->hwnd,&explorer,true,true);correcting=false;report(outcome,explorer,3u);if(auto matched=pendingEntry(data->hwnd,true))attachExplorerSubclass(data->hwnd,matched);}
-       return CallNextHookEx(nullptr,code,wp,lp);
+       return lastError.next(code,wp,lp);
       }
-      if((!visible&&entry->corrections>=3)||(visible&&((!isExplorer&&entry->corrections>=3)||entry->visibleCorrections>=mwm::startup::visibleBudget(isExplorer))))return CallNextHookEx(nullptr,code,wp,lp);
-      if(visible&&isExplorer&&GetTickCount64()-entry->visibleSince>500){if(!hasSubclass(data->hwnd))forget(data->hwnd);return CallNextHookEx(nullptr,code,wp,lp);}
+      if((!visible&&entry->corrections>=3)||(visible&&((!isExplorer&&entry->corrections>=3)||entry->visibleCorrections>=mwm::startup::visibleBudget(isExplorer))))return lastError.next(code,wp,lp);
+      if(visible&&isExplorer&&GetTickCount64()-entry->visibleSince>500){if(!hasSubclass(data->hwnd))forget(data->hwnd);return lastError.next(code,wp,lp);}
       if(!visible||data->message==WM_SETTEXT||data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW){
        if(!visible||entry->matchedRule!=capacity||data->message==WM_SETTEXT){
         const bool showing=data->message==WM_SHOWWINDOW&&data->wParam;
@@ -560,5 +587,5 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
    }
   }
  }
- return CallNextHookEx(nullptr,code,wp,lp);
+ return lastError.next(code,wp,lp);
 }

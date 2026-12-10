@@ -1,4 +1,5 @@
 #include "win.hpp"
+#include "display_targets.hpp"
 #include "rule_categories.hpp"
 #include "placement_shared.hpp"
 #include "localization.hpp"
@@ -243,6 +244,32 @@ struct Dialog {
   auto child=add(L"COMBOBOX",L"",x,y,width,rowHeight,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,3,"mwmCategory",std::move(values));
   if(child){for(const auto& name:names)SendMessageW(child,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));SendMessageW(child,CB_SETCURSEL,selected,0);}
  }
+ void displayCombo(int x,int y,int width){
+  std::vector<std::string> values{""};std::vector<std::wstring> names{tr(L"Automatic (global coordinates)")};
+  const auto current=get(f,"mwmDisplay");int selected=current.empty()?0:-1;
+  for(const auto& d:physicalDisplays()){
+   if(d.geometry.id==current)selected=static_cast<int>(values.size());
+   values.push_back(d.geometry.id);names.push_back(d.name+L" ("+std::to_wstring(d.geometry.right-d.geometry.x)+L" × "+std::to_wstring(d.geometry.bottom-d.geometry.y)+L")");
+  }
+  if(selected<0){selected=static_cast<int>(values.size());values.push_back(current);names.push_back(tr(L"Display unavailable"));}
+  auto child=add(L"COMBOBOX",L"",x,y,width,rowHeight,CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,3,"mwmDisplay",std::move(values));
+  if(child){for(const auto& name:names)SendMessageW(child,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));SendMessageW(child,CB_SETCURSEL,selected,0);}
+ }
+ void changeDisplay(const std::string& previous){
+  const auto current=get(f,"mwmDisplay");if(previous==current)return;
+  const int mode=num(f,"movetomode");if(mode==2||mode==3)return; // center modes use offsets
+  int x=num(f,"x"),y=num(f,"y");
+  const auto all=physicalDisplays();
+  if(previous.empty()&&!current.empty()){
+   const POINT p{x,y};const auto from=MonitorFromPoint(p,MONITOR_DEFAULTTONEAREST);
+   for(const auto& d:all)if(d.monitor==from){x-=d.geometry.x;y-=d.geometry.y;break;}
+  }else if(!previous.empty()&&current.empty()){
+   for(const auto& d:all)if(d.geometry.id==previous){x+=d.geometry.x;y+=d.geometry.y;break;}
+  }
+  f["x"]=std::to_string(x);f["y"]=std::to_string(y);
+  if(auto c=control("x"))SetWindowTextW(c,std::to_wstring(x).c_str());
+  if(auto c=control("y"))SetWindowTextW(c,std::to_wstring(y).c_str());
+ }
  void desktopCombo(const char* key,int x,int y,int width,bool matching){
   std::vector<std::string> values;std::vector<std::wstring> names;
   if(matching){values.push_back("current");names.push_back(tr(L"Current"));}
@@ -284,7 +311,7 @@ struct Dialog {
   enable("ignnonmain",{"ignnonmainmode"});
   enable("titlex",{"titlextime"});enable("ignifex",{"ignifexnum"});
   enable("matchstate",{"matchstatemode"});enable("imatchvdesk",{"imatchvdeskidx"});
-  enable("moveto",{"movetomode","x","y","lockpos","keeponscreen","offmode"});
+  enable("moveto",{"movetomode","x","y","lockpos","keeponscreen","offmode","mwmDisplay"});
   const bool offset=num(f,"moveto")&&num(f,"offmode")==1;
   for(auto key:{"offx","offy"})if(auto child=control(key))EnableWindow(child,offset);
   enable("sizeto",{"sizetomode","w","h","locksize"});
@@ -572,6 +599,7 @@ struct Dialog {
   }
   const auto geometry=capture(window);
   for(auto key:{"x","y","w","h","state"})f[key]=get(geometry,key);
+  captureDisplayPosition(f,geometry);
   if(actionsOnly||creating){
    const int desktop=windowDesktopIndex(window.hwnd);
    if(desktop>=0)f["desktop"]=desktopCode(desktop);
@@ -667,6 +695,11 @@ struct Dialog {
   check("moveto",tr(L"Move to"),margin,y,114);
   combo("movetomode",mode,y,modeWidth,{tr(L"This position"),tr(L"Last position"),tr(L"Center screen"),tr(L"Center owner"),tr(L"Center position")});
   pair(L"X","x","0",L"Y","y","0");
+  row();
+  label(tr(L"Display"),margin,y,114);
+  displayCombo(mode,y,right-mode);
+  row();
+  label(tr(L"X/Y relative to selected display"),mode,y,right-mode);
   row();
   check("lockpos",tr(L"Lock position"),mode,y,modeWidth);
   check("keeponscreen",tr(L"Keep on screen"),value,y,right-value);
@@ -894,7 +927,9 @@ LRESULT CALLBACK ruleProc(HWND h,UINT message,WPARAM w,LPARAM l){
     run();return 0;
    }
    if(HIWORD(w)==BN_CLICKED||HIWORD(w)==CBN_SELCHANGE){
-    dialog->sync();dialog->enableDependent();if(dialog->page==2)dialog->refreshCommandLists();
+    const auto previousDisplay=get(dialog->f,"mwmDisplay");
+    dialog->sync();if(reinterpret_cast<HWND>(l)==dialog->control("mwmDisplay"))dialog->changeDisplay(previousDisplay);
+    dialog->enableDependent();if(dialog->page==2)dialog->refreshCommandLists();
     auto missing=unsupported(dialog->f);
     dialog->status(missing.empty()?tr(L"Ready"):tr(L"Compatibility: ")+wide(missing));
    }

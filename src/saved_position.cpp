@@ -68,7 +68,7 @@ bool qualifies(const Engine& engine,size_t index,std::wstring& program,RECT& tar
     const auto& rules=engine.profile().rules;
     if(index>=rules.size())return false;
     const auto& r=rules[index];
-    if(!canRunRule(r)||get(r,"item","00")!="00"||!ruleCreatedAt(r)||num(r,"cmpprogram")!=1||num(r,"notprogram")||
+    if(!get(r,"mwmDisplay").empty()||!canRunRule(r)||get(r,"item","00")!="00"||!ruleCreatedAt(r)||num(r,"cmpprogram")!=1||num(r,"notprogram")||
        num(r,"cmpcaption")||num(r,"cmpwndclss")||
        !num(r,"moveto")||!num(r,"sizeto")||num(r,"movetomode")||num(r,"sizetomode")||(num(r,"stateto")&&num(r,"state")))return false;
     for(auto key:{"ignifex","ignnonmain","matchstate","imatchvdesk","tdelay","offmode","keeponscreen","mwmDeferStartupSize"})
@@ -76,6 +76,7 @@ bool qualifies(const Engine& engine,size_t index,std::wstring& program,RECT& tar
     const auto literalProgram=singleMatchLiteral(wide(get(r,"program")));
     if(!literalProgram)return false;
     program=*literalProgram;
+    if(startup::unmanagedExecutable(program))return false;
     if(program.find(L'|')!=std::wstring::npos||program.find(L'\0')!=std::wstring::npos||!std::filesystem::path(program).is_absolute()||eq(executableName(program),L"explorer"))return false;
     for(size_t i=0;i<rules.size();++i){
         const auto& other=rules[i];
@@ -149,7 +150,7 @@ Values readPositions(const std::wstring& program){
     return result;
 }
 
-bool enabled(const Engine& e){return e.config&&e.enabled&&!e.readOnly&&num(e.config->options,"prePlacement",1)&&num(e.profile().options,"bGenEnabled",1);}
+bool enabled(const Engine& e){return e.config&&e.enabled&&!e.readOnly&&!e.displayHold&&num(e.config->options,"prePlacement",1)&&num(e.profile().options,"bGenEnabled",1);}
 
 bool takeSample(Engine& engine,Learning& state){
     auto& sample=state.sample;

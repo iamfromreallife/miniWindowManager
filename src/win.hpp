@@ -101,7 +101,7 @@ bool cancelWindowTargetDrag(HWND);
 std::string unsupported(const Fields&);
 Fields capture(const WindowInfo&);
 struct Engine {
- HWND host{}; Config* config{}; size_t active{}; bool enabled=true,readOnly=false; std::vector<HWINEVENTHOOK> hooks;
+ HWND host{}; Config* config{}; size_t active{}; bool enabled=true,readOnly=false,displayHold=false,displayExecutePending=false; std::vector<HWINEVENTHOOK> hooks;
  enum class Visibility { Visible, Hidden, Reopening };
  struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{};};
  std::unordered_map<HWND,Track> track;std::unordered_map<HWND,ULONGLONG> minimizing;
@@ -113,7 +113,7 @@ struct Engine {
  void queueLifecycleClose(HWND,bool removed=false);
  void runWindowCommands(const Fields&,const std::string&,int);
  std::unordered_map<HWND,std::pair<WindowInfo,LONG_PTR>> styles;
- std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown;bool dispatching=false,posted=false; ULONGLONG nextReconcile{};
+ std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown,displayWaiting; ULONGLONG nextDisplayRetry{};bool dispatching=false,posted=false; ULONGLONG nextReconcile{};
  bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);void apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false);void restoreStyles();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();
 };
 }

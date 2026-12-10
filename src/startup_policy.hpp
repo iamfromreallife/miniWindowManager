@@ -8,6 +8,21 @@ namespace mwm::startup {
 constexpr bool nativePopupMenuClass(std::wstring_view cls) noexcept {
     return cls==L"#32768";
 }
+// Disk analyzers can be sensitive to injected GUI callbacks. Keep this
+// exception exact, case-insensitive, and independent of user rule predicates.
+constexpr bool unmanagedExecutable(std::wstring_view path) noexcept {
+    const auto slash=path.find_last_of(L"\\/");
+    const auto name=slash==std::wstring_view::npos?path:path.substr(slash+1);
+    const auto equals=[&](std::wstring_view expected){
+        if(name.size()!=expected.size())return false;
+        for(std::size_t i=0;i<name.size();++i){
+            auto ch=name[i];if(ch>=L'A'&&ch<=L'Z')ch+=L'a'-L'A';
+            if(ch!=expected[i])return false;
+        }
+        return true;
+    };
+    return equals(L"wiztree.exe")||equals(L"wiztree64.exe");
+}
 // Standard dialogs always retain their own creation size. Any other window
 // can opt into the same protection through a rule, irrespective of executable.
 constexpr bool deferNativeStartupSize(std::wstring_view cls,bool requested=false) noexcept {
