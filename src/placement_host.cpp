@@ -106,6 +106,7 @@ void publishExplorerSavedPosition(const std::vector<Rule>& rows){
  const auto length=GetWindowsDirectoryW(windows,MAX_PATH);
  if(!length||length>=MAX_PATH){explorerSavedPosition.stop();return;}
  const auto program=std::wstring(windows)+L"\\explorer.exe";
+ if(unmanagedExecutable(program)){explorerSavedPosition.stop();return;}
  const auto matches=[](const Predicate& p,const std::wstring& value){return compareText(p.mode,p.negate!=0,value,p.value);};
  for(const auto& rule:rows){
   if(!matches(rule.cls,explorerClass)||!matches(rule.program,program))continue;
@@ -143,8 +144,7 @@ void publishPrePlacement(Engine& en) try {
   // visible-window processing, including its original size and window state.
   const bool deferSize=startup::deferNativeStartupSize({},num(f,"mwmDeferStartupSize")!=0);
   r.maximize=!deferSize&&num(f,"stateto")&&num(f,"state",-1)==2&&(!imported||!num(f,"statetomode"));
-  r.mainMode=num(f,"ignnonmain")?num(f,"ignnonmainmode"):-1;
-  if(r.mainMode>3||r.mainMode<-1)r.pendingConditions|=PredicateData;
+  r.mainMode=num(f,"ignnonmain")?0:-1;
   if(num(f,"imatchvdesk"))r.pendingConditions|=DesktopData;
   if(num(f,"tdelay"))r.pendingConditions|=DelayData;
   // Explicit monitor placement is resolved against live physical identities by the host.
@@ -167,9 +167,13 @@ void publishPrePlacement(Engine& en) try {
  needsDesktopIds=publishDesktopIds;
  refreshDesktopIds();
  if(!trace){traceMapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Trace),traceName);if(traceMapping){trace=static_cast<Trace*>(MapViewOfFile(traceMapping,FILE_MAP_WRITE,0,0,sizeof(Trace)));if(!trace){CloseHandle(traceMapping);traceMapping=nullptr;}}}
+ // Publish compatibility exclusions atomically alongside the rule revision.
+ wchar_t excluded[compatibility::capacity][compatibility::nameChars]{};
+ const auto excludedCount=static_cast<DWORD>(std::min<size_t>(compatibilityExclusions.size(),compatibility::capacity));
+ for(DWORD i=0;i<excludedCount;++i)std::copy(compatibilityExclusions[i].begin(),compatibilityExclusions[i].end(),excluded[i]);
  // Saving UI state or timestamps must not invalidate an identical rule cache.
- const bool changed=firstProfile!=en.active||firstRuleIndices!=rowIndices||snap->uniform96!=dpiSafe||snap->count!=static_cast<DWORD>(rows.size())||std::memcmp(snap->rules,rows.data(),rows.size()*sizeof(Rule))!=0;
- if(changed){clearFirst();begin();++snap->revision;snap->uniform96=dpiSafe;snap->count=static_cast<DWORD>(rows.size());std::copy(rows.begin(),rows.end(),snap->rules);setHeartbeat(snap,heartbeatClock());end();}else setHeartbeat(snap,heartbeatClock());
+ const bool changed=snap->excludedCount!=excludedCount||std::memcmp(snap->excluded,excluded,sizeof excluded)!=0||firstProfile!=en.active||firstRuleIndices!=rowIndices||snap->uniform96!=dpiSafe||snap->count!=static_cast<DWORD>(rows.size())||std::memcmp(snap->rules,rows.data(),rows.size()*sizeof(Rule))!=0;
+ if(changed){clearFirst();begin();++snap->revision;snap->excludedCount=excludedCount;std::memcpy(snap->excluded,excluded,sizeof excluded);snap->uniform96=dpiSafe;snap->count=static_cast<DWORD>(rows.size());std::copy(rows.begin(),rows.end(),snap->rules);setHeartbeat(snap,heartbeatClock());end();}else setHeartbeat(snap,heartbeatClock());
  firstRuleIndices=std::move(rowIndices);firstProfile=en.active;
  if(firstTable&&(changed||firstTable->version!=magic||firstTable->revision!=snap->revision)){
   beginFirst();firstTable->ready=0;firstTable->version=magic;firstTable->owner=snap->owner;firstTable->revision=snap->revision;firstTable->count=snap->count;

@@ -45,10 +45,10 @@ Fields newRuleFields(const Fields& profileOptions){
  Fields rule={{"name","New rule"},{"caption",""},{"cmpcaption","0"},{"wndclss",""},{"cmpwndclss","0"},
               {"program",""},{"cmpprogram","0"},{"moveto","0"},{"movetomode","0"},{"x","0"},{"y","0"},
               {"sizeto","0"},{"sizetomode","0"},{"w","1000"},{"h","700"},{"stateto","0"},{"mwmEnabled","1"},
-              {"mwmDeferStartupSize","0"},{"titlex","1"},{"titlextime","2000"},{"ignifex","1"},{"ignifexnum","1"},{"tretry","1"},{"tretrytime","100"}};
+              {"mwmDeferStartupSize","0"},{"titlex","1"},{"titlextime","2000"},{"ignnonmain","1"},{"ignifex","1"},{"ignifexnum","1"},{"tretry","1"},{"tretrytime","100"}};
  constexpr std::string_view prefix="default.";
  for(const auto& [key,value]:profileOptions){
-  if(key.starts_with(prefix)&&key!="default.mwmEnabled"&&key!="default.mwmSafetyBlocked")rule[key.substr(prefix.size())]=value;
+  if(key.starts_with(prefix)&&key!="default.mwmEnabled"&&key!="default.mwmSafetyBlocked"&&key!="default.ignnonmainmode")rule[key.substr(prefix.size())]=value;
  }
  return rule;
 }

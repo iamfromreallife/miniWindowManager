@@ -1,3 +1,4 @@
+#include "secondary_window_win.hpp"
 #include "placement_shared.hpp"
 #include "match_expression.hpp"
 #include "startup_policy.hpp"
@@ -19,15 +20,39 @@ struct LastErrorScope {
   restore();return CallNextHookEx(nullptr,code,wp,lp);
  }
 };
-bool bypassProcess(){
- // Cached once per DLL lifetime, no per-message process queries or allocations.
- static const bool bypass=[] {
-  wchar_t path[32768];
+struct ProcessIdentity { wchar_t name[mwm::compatibility::nameChars]{}; bool bypass=true; };
+const ProcessIdentity& processIdentity(){
+ static const ProcessIdentity identity=[] {
+  ProcessIdentity out{};wchar_t path[32768];
   const DWORD n=GetModuleFileNameW(nullptr,path,ARRAYSIZE(path));
-  // If identity is unavailable, do not modify an unknown process.
-  return !n||n>=ARRAYSIZE(path)||mwm::startup::unmanagedExecutable(std::wstring_view(path,n));
+  if(!n||n>=ARRAYSIZE(path))return out;
+  const auto name=mwm::compatibility::basename(std::wstring_view(path,n));
+  if(name.empty()||name.size()>=ARRAYSIZE(out.name))return out;
+  std::copy(name.begin(),name.end(),out.name);
+  out.bypass=mwm::startup::unmanagedExecutable(name);
+  return out;
  }();
- return bypass;
+ return identity;
+}
+bool bypassProcess(){return processIdentity().bypass;}
+bool snapshotExcludes(const Snapshot* snap){
+ if(snap->excludedCount>mwm::compatibility::capacity)return true;
+ const auto& identity=processIdentity();if(identity.bypass)return true;
+ for(DWORD i=0;i<snap->excludedCount;++i){
+  const auto& name=snap->excluded[i];
+  unsigned n=0;while(n<mwm::compatibility::nameChars&&name[n])++n;
+  if(n&&n<mwm::compatibility::nameChars&&CompareStringOrdinal(identity.name,lstrlenW(identity.name),name,static_cast<int>(n),TRUE)==CSTR_EQUAL)return true;
+ }
+ return false;
+}
+// Do not retain mapping handles across host restarts. Check only relevant
+// top-level hook events, and recheck in the existing placement snapshot.
+bool configuredBypass(){
+ HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);if(!map)return false;
+ const auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));
+ bool excluded=false;
+ if(snap){const LONG seq=snap->seq;MemoryBarrier();if(!(seq&1)&&snap->version==magic)excluded=snapshotExcludes(snap);MemoryBarrier();if(snap->seq!=seq)excluded=false;UnmapViewOfFile(snap);}
+ CloseHandle(map);return excluded;
 }
 struct Recent {
  HWND hwnd;
@@ -102,6 +127,7 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
  *explorer=cl>0&&!lstrcmpiW(cls,L"CabinetWClass");
  const LONG seq=snap->seq;MemoryBarrier();
  if((seq&1)||snap->version!=magic||snap->owner==GetCurrentProcessId()||snap->count>capacity||!fresh(snap))return StaleSnapshot;
+ if(snapshotExcludes(snap))return Ineligible;
  if(startup&&!sameStartupRules(snap,*startup))return StaleSnapshot;
  DWORD style=static_cast<DWORD>(cs->style);
  if((style&WS_CHILD)||(style&(WS_MINIMIZE|WS_MAXIMIZE))||(cs->dwExStyle&WS_EX_NOACTIVATE))return Ineligible;
@@ -133,8 +159,7 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
   // only if the other selectors could match, so unrelated apps open normally.
   if(canMatchLater)*canMatchLater=true;
   if(!a)continue;
-  bool caption=(style&WS_CAPTION)==WS_CAPTION,menu=(style&WS_SYSMENU)!=0;
-  if(r.mainMode==0&&(!caption||!menu))continue;if(r.mainMode==1&&!caption&&!menu)continue;if(r.mainMode==2&&!caption)continue;if(r.mainMode==3&&!menu)continue;
+  if(r.mainMode>=0&&mwm::matching::isSecondaryWindow(hw,cs->dwExStyle,late?nullptr:cs->hwndParent))continue;
   // Layout-sensitive windows require their own original dimensions.
   // Leave resizing to the host's normal post-show SetWindowPos / WM_SIZE.
   const bool resize=r.size&&!deferSize;
@@ -276,7 +301,7 @@ bool snapshotMatches(const Recent* e,bool keepOnBusy=false){
  if(!e||!e->created)return false;
  HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);if(!map)return false;
  auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));bool ok=false;
- if(snap){auto seq=snap->seq;MemoryBarrier();ok=!(seq&1)&&snap->version==magic&&snap->owner!=GetCurrentProcessId()&&fresh(snap)&&snap->count<=capacity&&sameStartupRules(snap,*e);MemoryBarrier();const bool busy=(seq&1)||snap->seq!=seq;ok=busy?keepOnBusy:ok;UnmapViewOfFile(snap);}CloseHandle(map);return ok;
+ if(snap){auto seq=snap->seq;MemoryBarrier();ok=!(seq&1)&&snap->version==magic&&snap->owner!=GetCurrentProcessId()&&fresh(snap)&&snap->count<=capacity&&sameStartupRules(snap,*e)&&!snapshotExcludes(snap);MemoryBarrier();const bool busy=(seq&1)||snap->seq!=seq;ok=busy?keepOnBusy:ok;UnmapViewOfFile(snap);}CloseHandle(map);return ok;
 }
 void removeExplorerSubclass(HWND h,UINT_PTR id,DWORD_PTR ref){
  if(RemoveWindowSubclass(h,ExplorerStartupProc,id)){
@@ -365,7 +390,8 @@ LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
  bool ownTimer=msg==WM_TIMER&&wp==id;
  auto entry=pendingEntry(h,true);
  if(entry&&msg==WM_SYSCOMMAND&&(wp&0xfff0)==SC_RESTORE)entry->maximizedAt=0;
- bool detach=msg==WM_NCDESTROY||msg==WM_ENTERSIZEMOVE||IsIconic(h)||
+ const bool excluded=(msg==WM_WINDOWPOSCHANGING||msg==WM_NULL||msg==WM_SHOWWINDOW)&&configuredBypass();
+ bool detach=excluded||msg==WM_NCDESTROY||msg==WM_ENTERSIZEMOVE||IsIconic(h)||
              (IsZoomed(h)&&IsWindowVisible(h)&&!protectingMaximize(entry))||!entry||ownTimer;
  // Geometry callbacks validate the revision in the mapping they already read.
  if(!detach&&(msg==WM_NULL||msg==WM_SHOWWINDOW))detach=!snapshotMatches(entry,true);
@@ -376,7 +402,7 @@ LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
   // Give its window procedure the target rectangle as well as fixing the commit.
   beforeShow=editProposedGeometry(h,lp,*entry,false);
  }
- if(msg==WM_WINDOWPOSCHANGING)keepWindowPosInBackground(h,lp);
+ if(!excluded&&msg==WM_WINDOWPOSCHANGING)keepWindowPosInBackground(h,lp);
  lastError.restore();
  LRESULT result=ownTimer?0:DefSubclassProc(h,msg,wp,lp);
  if(!ownTimer)lastError.value=GetLastError();
@@ -391,7 +417,7 @@ LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
     report(outcome==AlreadyCorrect&&beforeShow==Applied?Applied:outcome,explorer,browser?6u:explorer?5u:7u);
    }
  }
- if(msg==WM_WINDOWPOSCHANGING&&IsWindow(h))keepWindowPosInBackground(h,lp);
+ if(!excluded&&msg==WM_WINDOWPOSCHANGING&&IsWindow(h))keepWindowPosInBackground(h,lp);
  --subclassDepth;return result;
 }
 void attachExplorerSubclass(HWND h,Recent* e){
@@ -489,6 +515,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPAR
  if(code<0||bypassProcess())return lastError.next(code,wp,lp);
  drainSubclassRefs();
  auto h=reinterpret_cast<HWND>(wp);
+ if((code==HCBT_ACTIVATE||code==HCBT_MINMAX||code==HCBT_MOVESIZE||(code==HCBT_CREATEWND&&topLevelCreation(lp)))&&configuredBypass()){
+  forget(h);forgetHidden(h);return lastError.next(code,wp,lp);
+ }
  if(code==HCBT_ACTIVATE&&shouldKeepDesktop(h,lp)){reportDesktop(3);return 1;}
  if(code==HCBT_MINMAX&&!correcting&&(LOWORD(lp)==SW_RESTORE||LOWORD(lp)==SW_SHOWNORMAL||LOWORD(lp)==SW_SHOWNOACTIVATE)&&
     IsWindowVisible(h)&&IsZoomed(h)){
@@ -539,6 +568,9 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
   if(data->message==WM_NCCREATE||data->message==WM_CREATE||data->message==WM_SETTEXT||data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW||data->message==WM_ENTERSIZEMOVE||data->message==WM_NCDESTROY){
    DWORD pid=0;auto tid=GetWindowThreadProcessId(data->hwnd,&pid);
    if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()){
+    if(GetAncestor(data->hwnd,GA_ROOT)==data->hwnd&&configuredBypass()){
+     forget(data->hwnd);forgetHidden(data->hwnd);return lastError.next(code,wp,lp);
+    }
     if(data->message==WM_NCDESTROY||data->message==WM_ENTERSIZEMOVE||(data->message==WM_CREATE&&data->lResult==-1)||(data->message==WM_NCCREATE&&!data->lResult)){
      forget(data->hwnd);
      if(data->message==WM_NCDESTROY)forgetHidden(data->hwnd);

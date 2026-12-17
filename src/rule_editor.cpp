@@ -308,7 +308,6 @@ struct Dialog {
    const bool on=num(f,parent)!=0;
    for(auto key:keys)if(auto child=control(key))EnableWindow(child,on);
   };
-  enable("ignnonmain",{"ignnonmainmode"});
   enable("titlex",{"titlextime"});enable("ignifex",{"ignifexnum"});
   enable("matchstate",{"matchstatemode"});enable("imatchvdesk",{"imatchvdeskidx"});
   enable("moveto",{"movetomode","x","y","lockpos","keeponscreen","offmode","mwmDisplay"});
@@ -661,8 +660,7 @@ struct Dialog {
   constexpr int criteria=value, criteriaWidth=552-value-7;
   int y=135+3*32+5+rowHeight;
   section(tr(L"Advanced matching"),y);y+=23;
-  check("ignnonmain",tr(L"Handle main window only"),margin,y,criteria-margin-7);
-  combo("ignnonmainmode",criteria,y,criteriaWidth,{tr(L"Caption and system menu"),tr(L"Caption or system menu"),tr(L"Caption only"),tr(L"System menu only")});
+  check("ignnonmain",tr(L"Automatically exclude secondary windows"),margin,y,editorRight-margin);
   y+=32;
   check("titlex",tr(L"Handle if title changed within (ms)"),margin,y,criteria-margin-7,1);
   edit("titlextime",criteria,y,80,"2000");
@@ -810,6 +808,7 @@ struct Dialog {
     themedMessage(h,(tr(L"Invalid numeric value: ")+wide(key)).c_str(),tr(L"Rule"),MB_ICONWARNING);return false;
    }
   }
+  f.erase("ignnonmainmode");
   if(editingDefaults)return true;
   if(!num(f,"cmpcaption")&&!num(f,"cmpwndclss")&&!num(f,"cmpprogram")){
    themedMessage(h,tr(L"Choose at least one match condition before enabling the rule."),tr(L"Rule"),MB_ICONWARNING);

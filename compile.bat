@@ -42,7 +42,7 @@ if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" (
   echo MSVC did not initialize the x64 target.
   goto archfailed
 )
-set "FLAGS=/nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W4 /guard:cf /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00"
+set "FLAGS=/nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W4 /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00"
 set "SECURITY=/DYNAMICBASE /NXCOMPAT /GUARD:CF"
 pushd resources
 rc /nologo /fo "..\build\x64\app.res" app.rc
@@ -65,7 +65,7 @@ if /i not "%VSCMD_ARG_TGT_ARCH%"=="x86" (
   echo MSVC did not initialize the x86 target.
   goto archfailed
 )
-set "FLAGS=/nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W4 /guard:cf /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00"
+set "FLAGS=/nologo /std:c++20 /EHsc /utf-8 /O2 /MT /W4 /guard:cf /DNOMINMAX /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0A00 /DWINVER=0x0A00"
 set "SECURITY=/DYNAMICBASE /NXCOMPAT /GUARD:CF"
 cl %FLAGS% /LD /Fo"build\x86\\" /Fe"release\miniWindowManagerHook32.dll" src\placement_hook.cpp /link /MACHINE:X86 /IMPLIB:build\x86\miniWindowManagerHook32.lib %SECURITY% user32.lib comctl32.lib ole32.lib uuid.lib
 if errorlevel 1 goto archfailed

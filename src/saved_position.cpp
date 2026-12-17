@@ -76,7 +76,7 @@ bool qualifies(const Engine& engine,size_t index,std::wstring& program,RECT& tar
     const auto literalProgram=singleMatchLiteral(wide(get(r,"program")));
     if(!literalProgram)return false;
     program=*literalProgram;
-    if(startup::unmanagedExecutable(program))return false;
+    if(unmanagedExecutable(program))return false;
     if(program.find(L'|')!=std::wstring::npos||program.find(L'\0')!=std::wstring::npos||!std::filesystem::path(program).is_absolute()||eq(executableName(program),L"explorer"))return false;
     for(size_t i=0;i<rules.size();++i){
         const auto& other=rules[i];

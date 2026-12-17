@@ -27,7 +27,10 @@ struct WakeWait {
   if(!holding){expected=settled;holding=true;requested=false;awake=false;}
   if(waking&&!awake){awake=true;startedAt=time;changedAt=time;candidate.clear();}
  }
- bool ready(uint64_t time) const {return holding&&awake&&!candidate.empty()&&time-changedAt>=stableMs&&(includes(candidate,expected)||time-startedAt>=timeoutMs);}
+ // WM_DISPLAYCHANGE can precede the new CCD layout; restart the quiet
+ // interval even when the first query still returns the previous geometry.
+ void signal(uint64_t time){changedAt=time;}
+ bool ready(uint64_t time,bool requirePrevious=true) const {return holding&&awake&&!candidate.empty()&&time-changedAt>=stableMs&&(!requirePrevious||includes(candidate,expected)||time-startedAt>=timeoutMs);}
  bool timedOut(uint64_t time) const{return awake&&time-startedAt>=timeoutMs&&!includes(candidate,expected);}
  void finish(){if(!candidate.empty())settled=candidate;holding=false;awake=false;requested=false;expected.clear();}
 };

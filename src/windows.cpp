@@ -1,8 +1,13 @@
+#include "secondary_window_win.hpp"
 #include "win.hpp"
 #include "display_targets.hpp"
 #include "startup_policy.hpp"
 #include "startup_caption_win.hpp"
 #include "placement_shared.hpp"
+#include "identity_cache.hpp"
+#include "runtime_recovery.hpp"
+#include <memory>
+#include <exception>
 #include <fstream>
 #include <optional>
 
@@ -23,13 +28,64 @@ bool isAppWindow(HWND h){
  for(const auto* windowClass:appWindowClasses)if(wcscmp(name,windowClass)==0)return true;
  return false;
 }
-WindowInfo inspect(HWND h){WindowInfo w;w.hwnd=h;if(!IsWindow(h))return w;GetWindowThreadProcessId(h,&w.pid);if(!w.pid||(w.pid==GetCurrentProcessId()&&!isAppWindow(h)))return w;HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,w.pid);if(p){FILETIME c,e,k,u;if(GetProcessTimes(p,&c,&e,&k,&u))w.born=stamp(c);wchar_t shortPath[512];DWORD n=ARRAYSIZE(shortPath);if(QueryFullProcessImageNameW(p,0,shortPath,&n))w.path.assign(shortPath,n);else if(GetLastError()==ERROR_INSUFFICIENT_BUFFER){w.path.resize(32768);n=static_cast<DWORD>(w.path.size());if(QueryFullProcessImageNameW(p,0,w.path.data(),&n))w.path.resize(n);else w.path.clear();}CloseHandle(p);}wchar_t title[2048],cls[512];int n=GetWindowTextW(h,title,ARRAYSIZE(title));if(n>0)w.title.assign(title,n);n=GetClassNameW(h,cls,ARRAYSIZE(cls));if(n>0)w.cls.assign(cls,n);GetWindowRect(h,&w.rect);w.state=IsIconic(h)?1:IsZoomed(h)?2:0;auto style=GetWindowLongPtrW(h,GWL_STYLE);w.style=style;return w;}
-static bool eligible(HWND h,bool beforeShow=false){if((!beforeShow&&!IsWindowVisible(h))||GetAncestor(h,GA_ROOT)!=h||h==GetShellWindow())return false;DWORD cloaked=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked){if(cloaked!=DWM_CLOAKED_SHELL||!windowHasDesktop(h))return false;}wchar_t c[128]{};GetClassNameW(h,c,128);return !startup::nativePopupMenuClass(c)&&wcscmp(c,L"Progman")&&wcscmp(c,L"WorkerW")&&wcscmp(c,L"Shell_TrayWnd")&&wcscmp(c,L"Shell_SecondaryTrayWnd")&&wcscmp(c,L"Windows.UI.Core.CoreWindow")&&wcscmp(c,L"XamlExplorerHostIslandWindow");}
-bool isRuleTarget(HWND h){
-    DWORD pid{};
-    return h&&GetWindowThreadProcessId(h,&pid)&&(pid!=GetCurrentProcessId()||isAppWindow(h))&&eligible(h)&&!startup::unmanagedExecutable(inspect(h).path);
+// Keep only immutable process properties. The retained process handle is
+// checked before every cache hit, protecting against numeric PID reuse.
+struct ProcessIdentity {
+ struct Close {void operator()(void* h)const noexcept {if(h)CloseHandle(h);}};
+ std::unique_ptr<void,Close> handle;
+ uint64_t born{};
+ std::wstring path;
+};
+static thread_local analysis::IdentityCache<DWORD,ProcessIdentity> identities;
+static std::optional<ProcessIdentity> readProcess(DWORD pid,bool synchronizable){
+ ProcessIdentity value;
+ value.handle.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|(synchronizable?SYNCHRONIZE:0),FALSE,pid));
+ if(!value.handle)return {};
+ FILETIME c,e,k,u;if(!GetProcessTimes(value.handle.get(),&c,&e,&k,&u))return {};
+ value.born=stamp(c);
+ wchar_t path[512];DWORD n=ARRAYSIZE(path);
+ if(QueryFullProcessImageNameW(value.handle.get(),0,path,&n))value.path.assign(path,n);
+ else if(GetLastError()==ERROR_INSUFFICIENT_BUFFER){value.path.resize(32768);n=static_cast<DWORD>(value.path.size());if(QueryFullProcessImageNameW(value.handle.get(),0,value.path.data(),&n))value.path.resize(n);else value.path.clear();}
+ return std::optional<ProcessIdentity>{std::move(value)};
 }
-std::vector<WindowInfo> enumerate(){std::vector<WindowInfo> v;EnumWindows([](HWND h,LPARAM p)->BOOL{if(eligible(h)){auto w=inspect(h);if(w.born&&!w.title.empty()&&!startup::unmanagedExecutable(w.path))reinterpret_cast<std::vector<WindowInfo>*>(p)->push_back(std::move(w));}return TRUE;},reinterpret_cast<LPARAM>(&v));return v;}
+static bool liveIdentity(const ProcessIdentity& p){return p.born&&WaitForSingleObject(p.handle.get(),0)==WAIT_TIMEOUT;}
+static bool inspectIdentity(HWND h,WindowInfo& w,bool includePath=true){
+ w.hwnd=h;if(!IsWindow(h))return false;
+ GetWindowThreadProcessId(h,&w.pid);if(!w.pid||(w.pid==GetCurrentProcessId()&&!isAppWindow(h)))return false;
+ if(const auto* cached=identities.get(w.pid,GetTickCount64(),liveIdentity,[](DWORD pid){auto p=readProcess(pid,true);if(p&&p->path.empty())return std::optional<ProcessIdentity>{};return p;})){
+  w.born=cached->born;if(includePath)w.path=cached->path;
+ }else if(auto fresh=readProcess(w.pid,false)){w.born=fresh->born;if(includePath)w.path=std::move(fresh->path);}
+ DWORD confirmed{};if(!GetWindowThreadProcessId(h,&confirmed)||confirmed!=w.pid){w.born=0;w.path.clear();return false;}
+ return w.born!=0;
+}
+static std::wstring windowClass(HWND h){wchar_t c[512]{};const int n=GetClassNameW(h,c,ARRAYSIZE(c));return n>0?std::wstring(c,n):std::wstring{};}
+static WindowInfo inspectWindow(HWND h,const std::wstring* knownClass,bool geometry,bool style=true){
+ WindowInfo w;if(!inspectIdentity(h,w)&&(!geometry||!w.pid||(w.pid==GetCurrentProcessId()&&!isAppWindow(h))))return w;
+ wchar_t title[2048];const int n=GetWindowTextW(h,title,ARRAYSIZE(title));if(n>0)w.title.assign(title,n);
+ w.cls=knownClass?*knownClass:windowClass(h);
+ if(geometry)GetWindowRect(h,&w.rect);
+ w.state=IsIconic(h)?1:IsZoomed(h)?2:0;
+ if(style)w.style=GetWindowLongPtrW(h,GWL_STYLE);
+ return w;
+}
+WindowInfo inspect(HWND h){return inspectWindow(h,nullptr,true);}
+static bool eligible(HWND h,bool beforeShow=false,std::wstring* knownClass=nullptr){
+ if((!beforeShow&&!IsWindowVisible(h))||GetAncestor(h,GA_ROOT)!=h||h==GetShellWindow())return false;
+ DWORD cloaked=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked){if(cloaked!=DWM_CLOAKED_SHELL||!windowHasDesktop(h))return false;}
+ wchar_t buffer[512]{};const int n=GetClassNameW(h,buffer,ARRAYSIZE(buffer));const std::wstring_view c(buffer,n>0?static_cast<size_t>(n):0);
+ if(startup::nativePopupMenuClass(c)||c==L"Progman"||c==L"WorkerW"||c==L"Shell_TrayWnd"||c==L"Shell_SecondaryTrayWnd"||c==L"Windows.UI.Core.CoreWindow"||c==L"XamlExplorerHostIslandWindow")return false;
+ if(knownClass)knownClass->assign(c);return true;
+}
+bool isRuleTarget(HWND h){
+ DWORD pid{};if(!h||!GetWindowThreadProcessId(h,&pid)||(pid==GetCurrentProcessId()&&!isAppWindow(h))||!eligible(h))return false;
+ WindowInfo w;inspectIdentity(h,w);return !unmanagedExecutable(w.path);
+}
+static std::vector<WindowInfo> enumerateWindows(bool geometry){
+ struct Context {std::vector<WindowInfo> windows;bool geometry;std::exception_ptr error;};Context context{{},geometry,{}};
+ EnumWindows([](HWND h,LPARAM p)->BOOL{auto& ctx=*reinterpret_cast<Context*>(p);try{std::wstring cls;if(eligible(h,false,&cls)){auto w=inspectWindow(h,&cls,ctx.geometry,ctx.geometry);if(w.born&&!w.title.empty()&&!unmanagedExecutable(w.path))ctx.windows.push_back(std::move(w));}return TRUE;}catch(...){ctx.error=std::current_exception();return FALSE;}},reinterpret_cast<LPARAM>(&context));
+ if(context.error)std::rethrow_exception(context.error);return std::move(context.windows);
+}
+std::vector<WindowInfo> enumerate(){return enumerateWindows(true);}
 static bool compare(const Fields& f,const char* key,const char* mode,const char* neg,const std::wstring& value){const int comparison=num(f,mode);if(!comparison)return true;return compareText(comparison,num(f,neg)!=0,value,wide(get(f,key)));}
 // Restrict this to startup assignment, not ordinary rule matching or explicit
 // profile execution. A visible main window and positive title rules keep the
@@ -43,15 +99,15 @@ static bool deferStartupCaption(const Fields& r,const WindowInfo& w){
 }
 std::string unsupported(const Fields& f){std::vector<std::string> s;if(num(f,"desktopto")&&ruleDesktopTarget(f)<0)s.push_back("unsupported virtual desktop mode or destination");if(num(f,"moveto")&&(num(f,"offmode")<0||num(f,"offmode")>5))s.push_back("unknown window offset mode");if(num(f,"imatchvdesk")&&get(f,"imatchvdeskidx")!="current"&&desktopIndex(get(f,"imatchvdeskidx"))<0)s.push_back("unknown desktop match");if((num(f,"moveto")&&num(f,"movetomode")>4)||(num(f,"sizeto")&&num(f,"sizetomode")>1)||(num(f,"stateto")&&num(f,"statetomode")>1))s.push_back("placement mode");if(num(f,"cmpcaption")>=5||num(f,"cmpwndclss")>=5||num(f,"cmpprogram")>=5)s.push_back("regular expression or unknown comparison");if(get(f,"mwmImported")=="1"){auto blocked=importedPlacementBlocker(f);if(!blocked.empty())s.push_back(blocked);for(auto pair:{std::pair{"moveto","movetomode"},std::pair{"sizeto","sizetomode"},std::pair{"stateto","statetomode"}})if(num(f,pair.first)&&num(f,pair.second))s.push_back(std::string("unverified active ")+pair.second+"="+get(f,pair.second));if(num(f,"activate")||num(f,"orderto")||num(f,"clickthrough"))s.push_back("imported activation, Z-order and click-through actions are skipped");}std::string r;for(auto& x:s){if(!r.empty())r+=", ";r+=x;}return r;}
 bool canRunRule(const Fields& f){return num(f,"mwmEnabled",1)&& (get(f,"mwmImported")=="1"?importedPlacementCompatible(f):unsupported(f).empty());}
-bool matches(const Fields& f,const WindowInfo& w){if(num(f,"mwmEnabled",1)==0||get(f,"item","00")!="00"||!w.born||startup::nativePopupMenuClass(w.cls)||startup::unmanagedExecutable(w.path))return false;if(get(f,"mwmDeskImport")=="1"&&(!deskRuleHasSelector(f)||!deskRuleHasPlacement(f)))return false;bool constrained=num(f,"cmpcaption")||num(f,"cmpwndclss")||num(f,"cmpprogram");if(!constrained)return false;if(!compare(f,"caption","cmpcaption","notcaption",w.title)||!compare(f,"wndclss","cmpwndclss","notwndclss",w.cls)||(!(get(f,"mwmImported")=="1"&&get(f,"program").empty())&&!compare(f,"program","cmpprogram","notprogram",w.path)))return false;if(num(f,"ignnonmain")){bool caption=(w.style&WS_CAPTION)==WS_CAPTION,menu=(w.style&WS_SYSMENU)!=0;switch(num(f,"ignnonmainmode")){case 0:if(!caption||!menu)return false;break;case 1:if(!caption&&!menu)return false;break;case 2:if(!caption)return false;break;case 3:if(!menu)return false;break;default:return false;}}if(num(f,"matchstate")&&w.state!=(UINT)num(f,"matchstatemode"))return false;if(num(f,"imatchvdesk")){auto code=get(f,"imatchvdeskidx");if(code=="current"){if(!windowOnCurrentDesktop(w.hwnd))return false;}else{int wanted=desktopIndex(code);if(wanted<0||windowDesktopIndex(w.hwnd)!=wanted)return false;}}return true;}
+bool matches(const Fields& f,const WindowInfo& w){if(num(f,"mwmEnabled",1)==0||get(f,"item","00")!="00"||!w.born||startup::nativePopupMenuClass(w.cls)||unmanagedExecutable(w.path))return false;if(get(f,"mwmDeskImport")=="1"&&(!deskRuleHasSelector(f)||!deskRuleHasPlacement(f)))return false;bool constrained=num(f,"cmpcaption")||num(f,"cmpwndclss")||num(f,"cmpprogram");if(!constrained)return false;if(!compare(f,"caption","cmpcaption","notcaption",w.title)||!compare(f,"wndclss","cmpwndclss","notwndclss",w.cls)||(!(get(f,"mwmImported")=="1"&&get(f,"program").empty())&&!compare(f,"program","cmpprogram","notprogram",w.path)))return false;if(num(f,"ignnonmain")&&matching::isSecondaryWindow(w.hwnd))return false;if(num(f,"matchstate")&&w.state!=(UINT)num(f,"matchstatemode"))return false;if(num(f,"imatchvdesk")){auto code=get(f,"imatchvdeskidx");if(code=="current"){if(!windowOnCurrentDesktop(w.hwnd))return false;}else{int wanted=desktopIndex(code);if(wanted<0||windowDesktopIndex(w.hwnd)!=wanted)return false;}}return true;}
 Fields capture(const WindowInfo& w){RECT r=w.rect;WINDOWPLACEMENT wp{sizeof wp};if(w.state!=0&&GetWindowPlacement(w.hwnd,&wp)){r=wp.rcNormalPosition;MONITORINFO mi{sizeof mi};if(!(GetWindowLongPtrW(w.hwnd,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)&&GetMonitorInfoW(MonitorFromWindow(w.hwnd,MONITOR_DEFAULTTONEAREST),&mi))OffsetRect(&r,mi.rcWork.left-mi.rcMonitor.left,mi.rcWork.top-mi.rcMonitor.top);}return {{"item","00"},{"name",narrow(w.title)},{"caption",escapeMatchLiteral(narrow(w.title))},{"cmpcaption","1"},{"wndclss",escapeMatchLiteral(narrow(w.cls))},{"cmpwndclss","1"},{"program",escapeMatchLiteral(narrow(w.path))},{"cmpprogram",w.path.empty()?"0":"1"},{"moveto","1"},{"movetomode","0"},{"x",std::to_string(r.left)},{"y",std::to_string(r.top)},{"sizeto","1"},{"sizetomode","0"},{"w",std::to_string(r.right-r.left)},{"h",std::to_string(r.bottom-r.top)},{"stateto","1"},{"state",std::to_string(w.state)},{"mwmEnabled","1"}};}
-static Engine* instance=nullptr;static void CALLBACK eventProc(HWINEVENTHOOK,DWORD e,HWND h,LONG obj,LONG child,DWORD,DWORD){if(!instance||!h||obj!=OBJID_WINDOW||child!=CHILDID_SELF)return;DWORD pid{};GetWindowThreadProcessId(h,&pid);if(pid!=GetCurrentProcessId()||isAppWindow(h))instance->queue(h,e);}
+static Engine* instance=nullptr;static void CALLBACK eventProc(HWINEVENTHOOK,DWORD e,HWND h,LONG obj,LONG child,DWORD,DWORD){if(!instance||!h||obj!=OBJID_WINDOW||child!=CHILDID_SELF)return;DWORD pid{};GetWindowThreadProcessId(h,&pid);if(pid!=GetCurrentProcessId()||isAppWindow(h)){try{instance->queue(h,e);}catch(const std::exception& ex){runtime::log("window-event-exception",e);try{instance->note(L"Window event failed: "+wide(ex.what()));}catch(...){}}catch(...){runtime::log("unknown-window-event-exception",e);try{instance->note(L"Window event failed: unknown exception");}catch(...){}}}}
 void Engine::note(std::wstring s){if(log.size()>=200)log.pop_front();log.push_back(redactDiagnostic(std::move(s)));}
 Profile& Engine::profile(){return config->profiles.at(active);}
 const Profile& Engine::profile() const {return config->profiles.at(active);}
-void Engine::start(HWND h,Config* c){host=h;config=c;active=std::min((size_t)std::max(0,num(c->options,"active")),c->profiles.size()-1);enabled=num(c->options,"enabled",1)!=0;instance=this;for(auto range:{std::pair<DWORD,DWORD>{EVENT_OBJECT_CREATE,EVENT_OBJECT_HIDE},{EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_NAMECHANGE},{EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZEEND},{EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND},{EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND}}){auto hook=SetWinEventHook(range.first,range.second,nullptr,eventProc,0,0,WINEVENT_OUTOFCONTEXT);if(hook)hooks.push_back(hook);else note(L"WinEvent hook failed");}SetTimer(h,1,80,nullptr);for(auto& w:enumerate()){pending.insert(w.hwnd);lifecycle[w.hwnd]={w.pid,w.born};}note(L"Window engine initialized — immediate event dispatch");publishPrePlacement(*this);wake();}
-void Engine::stop(){KillTimer(host,1);for(auto h:hooks)UnhookWinEvent(h);hooks.clear();instance=nullptr;host=nullptr;lifecycle.clear();closing.clear();stopPrePlacement();restoreStyles();resetVirtualDesktops();}
-void Engine::reset(){stopSavedPositions();invalidateFirstOwnership();nextReconcile=0;displayWaiting.clear();track.clear();pending.clear();moveEnded.clear();destroyed.clear();early.clear();shown.clear();if(config)publishPrePlacement(*this);}
+void Engine::start(HWND h,Config* c){host=h;config=c;loadCompatibilityExclusions(*c);active=std::min((size_t)std::max(0,num(c->options,"active")),c->profiles.size()-1);enabled=num(c->options,"enabled",1)!=0;instance=this;for(auto range:{std::pair<DWORD,DWORD>{EVENT_OBJECT_CREATE,EVENT_OBJECT_HIDE},{EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_NAMECHANGE},{EVENT_SYSTEM_MOVESIZESTART,EVENT_SYSTEM_MOVESIZEEND},{EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND},{EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND}}){auto hook=SetWinEventHook(range.first,range.second,nullptr,eventProc,0,0,WINEVENT_OUTOFCONTEXT);if(hook)hooks.push_back(hook);else note(L"WinEvent hook failed");}SetTimer(h,1,80,nullptr);for(auto& w:enumerateWindows(false)){pending.insert(w.hwnd);lifecycle[w.hwnd]={w.pid,w.born};}note(L"Window engine initialized — immediate event dispatch");publishPrePlacement(*this);wake();}
+void Engine::stop(){KillTimer(host,1);for(auto h:hooks)UnhookWinEvent(h);hooks.clear();instance=nullptr;host=nullptr;lifecycle.clear();closing.clear();stopPrePlacement();restoreStyles();resetVirtualDesktops();identities.clear();}
+void Engine::reset(){displayRecovery.cancel();manualMoves.clear();stopSavedPositions();invalidateFirstOwnership();nextReconcile=0;displayWaiting.clear();track.clear();pending.clear();moveEnded.clear();destroyed.clear();early.clear();shown.clear();if(config)publishPrePlacement(*this);}
 void Engine::switchProfile(size_t n){active=n;reset();}
 void Engine::wake(){if(!posted&&host){posted=PostMessageW(host,ENGINE_DISPATCH,0,0)!=FALSE;}}
 // WinEvent is asynchronous. Check both the actual iconic state and a short
@@ -61,8 +117,14 @@ void Engine::cancelStartup(HWND h){auto i=track.find(h);if(i!=track.end()){i->se
 void Engine::queue(HWND h,DWORD e){
  if(e==EVENT_OBJECT_DESTROY){
   queueLifecycleClose(h,true);
-  if(destroyed.size()<4096)destroyed.insert(h);early.erase(h);shown.erase(h);minimizing.erase(h);wake();return;}
- if(e==EVENT_SYSTEM_MOVESIZESTART){observeSavedPositionMove(*this,h,true);auto it=track.find(h);if(it!=track.end()){it->second.retries=0;it->second.desktopPending=false;it->second.requestAt=0;it->second.visibility=Visibility::Visible;}return;}
+  if(destroyed.size()<4096)destroyed.insert(h);early.erase(h);shown.erase(h);minimizing.erase(h);manualMoves.erase(h);wake();return;}
+ if(e==EVENT_SYSTEM_MOVESIZESTART){
+  // Ignore movesize notifications emitted while Windows is rearranging the desktop.
+  if(displayHold)return;
+  if(manualMoves.size()<4096)manualMoves.insert(h);
+  if(!displayRecovery.learningSuspended(GetTickCount64()))observeSavedPositionMove(*this,h,true);
+  auto it=track.find(h);if(it!=track.end()){it->second.displayRecoverySkip=true;it->second.displayRestorePending=false;it->second.retries=0;it->second.desktopPending=false;it->second.requestAt=0;it->second.visibility=Visibility::Visible;}return;
+ }
  if(GetAncestor(h,GA_ROOT)!=h)return;
  if(e==EVENT_OBJECT_HIDE){
   // Closing to the tray hides a live HWND; its process need not terminate.
@@ -80,7 +142,13 @@ void Engine::queue(HWND h,DWORD e){
  if(e==EVENT_SYSTEM_MINIMIZESTART){if(minimizing.size()<4096||minimizing.count(h))minimizing[h]=GetTickCount64();cancelStartup(h);if(pending.size()<4096)pending.insert(h);wake();return;}
  if(e==EVENT_SYSTEM_MINIMIZEEND){minimizing.erase(h);cancelStartup(h);refreshSavedPositionSample(h);auto it=track.find(h);if(it!=track.end())it->second.restoredByUser=true;}
  if(e==EVENT_OBJECT_SHOW&&shown.size()<4096)shown.insert(h);
- if(e==EVENT_SYSTEM_MOVESIZEEND){observeSavedPositionMove(*this,h,false);if(moveEnded.size()<4096)moveEnded.insert(h);}
+ if(e==EVENT_SYSTEM_MOVESIZEEND){
+  const bool manual=manualMoves.erase(h)!=0;
+  if(!displayHold&&!displayRecovery.learningSuspended(GetTickCount64())){
+   if(manual){observeSavedPositionMove(*this,h,false);if(moveEnded.size()<4096)moveEnded.insert(h);}
+  }
+  if(manual)if(auto it=track.find(h);it!=track.end()){it->second.displayRecoverySkip=true;it->second.displayRestorePending=false;}
+ }
  if(pending.size()<4096)pending.insert(h);
  // Creation may arrive before the first ShowWindow. Do not mark the rule executed yet.
  if((e==EVENT_OBJECT_CREATE||e==EVENT_OBJECT_NAMECHANGE)&&!IsWindowVisible(h)&&early.size()<4096)early.insert(h);
@@ -96,8 +164,8 @@ int appWindowShowMode(HWND h,int normal){
  return maximize?SW_SHOWMAXIMIZED:normal;
 }
 void Engine::earlyPlace(HWND h,bool* maximize){
- if(displayHold||!enabled||readOnly||!num(profile().options,"bGenEnabled",1)||minimizeProtected(h)||IsWindowVisible(h)||!eligible(h,true))return;
- auto w=inspect(h);if(!w.born||startup::unmanagedExecutable(w.path)||w.state!=0||(w.title.empty()&&!(w.style&WS_SYSMENU)))return;
+ std::wstring cls;if(displayHold||!enabled||readOnly||!num(profile().options,"bGenEnabled",1)||minimizeProtected(h)||IsWindowVisible(h)||!eligible(h,true,&cls))return;
+ auto w=inspectWindow(h,&cls,false);if(!w.born||unmanagedExecutable(w.path)||w.state!=0||(w.title.empty()&&!(w.style&WS_SYSMENU)))return;
  for(const auto& r:profile().rules){if(!canRunRule(r))continue;
   if(!compare(r,"caption","cmpcaption","notcaption",w.title)||!compare(r,"wndclss","cmpwndclss","notwndclss",w.cls)||(!(get(r,"mwmImported")=="1"&&get(r,"program").empty())&&!compare(r,"program","cmpprogram","notprogram",w.path)))continue;
   // Conditions requiring a fully initialized window cannot be evaluated safely pre-show.
@@ -122,20 +190,20 @@ void Engine::earlyPlace(HWND h,bool* maximize){
   return;
  }
 }
-void Engine::tick(){posted=false;if(dispatching||displayHold)return;dispatching=true;struct ResetDispatch{bool& flag;~ResetDispatch(){flag=false;}} dispatchGuard{dispatching};heartbeatPrePlacement();pollSavedPositions(*this);if(enabled&&!readOnly&&!displayWaiting.empty()&&GetTickCount64()>=nextDisplayRetry){nextDisplayRetry=GetTickCount64()+1000;auto waiting=displayWaiting;for(auto hw:waiting){if(!IsWindow(hw))displayWaiting.erase(hw);else if(IsWindowVisible(hw))process(hw);else displayWaiting.erase(hw);}}auto gone=std::move(destroyed);destroyed.clear();for(auto hw:gone){track.erase(hw);styles.erase(hw);displayWaiting.erase(hw);}
- auto closed=std::move(closing);closing.clear();for(const auto& state:closed)runCloseCommands(state);if(enabled&&!readOnly&&GetTickCount64()>=nextReconcile){nextReconcile=GetTickCount64()+1000;EnumWindows([](HWND hw,LPARAM p)->BOOL{auto* en=reinterpret_cast<Engine*>(p);if(!en->track.count(hw)&&eligible(hw)&&en->pending.size()<4096)en->pending.insert(hw);return TRUE;},reinterpret_cast<LPARAM>(this));}auto candidates=std::move(early);early.clear();for(auto hw:candidates)earlyPlace(hw);auto work=std::move(pending);pending.clear();auto moved=std::move(moveEnded);moveEnded.clear();bool changed=false;if(enabled&&!readOnly){for(auto h:moved){auto i=track.find(h);if(i==track.end()||i->second.rule>=profile().rules.size())continue;i->second.retries=0;if(!IsWindowVisible(h)||i->second.visibility==Visibility::Hidden)continue;i->second.visibility=Visibility::Visible;auto w=inspect(h);if(w.pid!=i->second.pid||w.born!=i->second.born||w.state!=0)continue;auto& r=profile().rules[i->second.rule];if(get(r,"mwmImported")=="1")continue;if(num(r,"movetomode")==1&&!num(r,"lockpos")&&!num(r,"offmode")){changed|=rememberDisplayPosition(r,static_cast<int>(w.rect.left),static_cast<int>(w.rect.top));}if(num(r,"sizetomode")==1&&!num(r,"locksize")){r["w"]=std::to_string(w.rect.right-w.rect.left);r["h"]=std::to_string(w.rect.bottom-w.rect.top);changed=true;}}}if(changed)persist();// Browser PWAs may set their final title without a useful WinEvent.
+void Engine::tick(){posted=false;if(dispatching||displayHold)return;if(executeQueued){const bool force=executeQueuedForce;executeQueued=executeQueuedForce=false;execute(force);}dispatching=true;struct ResetDispatch{bool& flag;~ResetDispatch(){flag=false;}} dispatchGuard{dispatching};heartbeatPrePlacement();if(displayRecovery.due(GetTickCount64()))reapplyDisplayGeometry();if(!displayRecovery.learningSuspended(GetTickCount64()))pollSavedPositions(*this);if(enabled&&!readOnly&&!displayWaiting.empty()&&GetTickCount64()>=nextDisplayRetry){nextDisplayRetry=GetTickCount64()+1000;auto waiting=displayWaiting;for(auto hw:waiting){if(!IsWindow(hw))displayWaiting.erase(hw);else if(IsWindowVisible(hw))process(hw);else displayWaiting.erase(hw);}}auto gone=std::move(destroyed);destroyed.clear();for(auto hw:gone){track.erase(hw);styles.erase(hw);displayWaiting.erase(hw);}
+ auto closed=std::move(closing);closing.clear();for(const auto& state:closed)runCloseCommands(state);if(enabled&&!readOnly&&GetTickCount64()>=nextReconcile){nextReconcile=GetTickCount64()+1000;EnumWindows([](HWND hw,LPARAM p)->BOOL{auto* en=reinterpret_cast<Engine*>(p);if(!en->track.count(hw)&&eligible(hw)&&en->pending.size()<4096)en->pending.insert(hw);return TRUE;},reinterpret_cast<LPARAM>(this));}auto candidates=std::move(early);early.clear();for(auto hw:candidates)earlyPlace(hw);auto work=std::move(pending);pending.clear();auto moved=std::move(moveEnded);moveEnded.clear();bool changed=false;if(enabled&&!readOnly&&!displayRecovery.learningSuspended(GetTickCount64())){for(auto h:moved){auto i=track.find(h);if(i==track.end()||i->second.rule>=profile().rules.size())continue;i->second.retries=0;if(!IsWindowVisible(h)||i->second.visibility==Visibility::Hidden)continue;i->second.visibility=Visibility::Visible;auto w=inspect(h);if(w.pid!=i->second.pid||w.born!=i->second.born||w.state!=0)continue;auto& r=profile().rules[i->second.rule];if(get(r,"mwmImported")=="1")continue;if(num(r,"movetomode")==1&&!num(r,"lockpos")&&!num(r,"offmode")){changed|=rememberDisplayPosition(r,static_cast<int>(w.rect.left),static_cast<int>(w.rect.top));}if(num(r,"sizetomode")==1&&!num(r,"locksize")){r["w"]=std::to_string(w.rect.right-w.rect.left);r["h"]=std::to_string(w.rect.bottom-w.rect.top);changed=true;}}}if(changed)persist();// Browser PWAs may set their final title without a useful WinEvent.
  // Recheck only recent unmatched windows, not the whole desktop.
  if(enabled&&!readOnly){auto probeNow=GetTickCount64();for(auto& [hw,t]:track){if(t.rule==SIZE_MAX&&probeNow-t.first<8000&&probeNow>=t.nextMatchProbe&&!minimizeProtected(hw)){t.nextMatchProbe=probeNow+80;work.insert(hw);}}}
  // Apply rules to first-show events before scanning retries or unrelated updates.
  auto newlyShown=std::move(shown);shown.clear();
  for(auto h:newlyShown){work.erase(h);process(h);}
- for(auto h:work)process(h);if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){auto now=GetTickCount64();for(auto& [hw,t]:track){if(!t.retries||now<t.retryDue||t.rule>=profile().rules.size()||!IsWindowVisible(hw))continue;auto w=inspect(hw);if(w.pid!=t.pid||w.born!=t.born||w.state==1||minimizeProtected(hw)){cancelStartup(hw);continue;}const auto& original=profile().rules[t.rule];if(!canRunRule(original)){t.retries=0;continue;}bool matched;if(num(original,"desktopto")&&t.observedDesktop>=0&&num(original,"imatchvdesk")){auto match=original;match["imatchvdesk"]="0";matched=matches(match,w);}else matched=matches(original,w);if(!matched){t.retries=0;continue;}auto r=geometryRetryRule(original);apply(r,w,false,true);if(t.retries)--t.retries;if(!t.retries)t.visibility=Visibility::Visible;t.retryDue=now+(ULONGLONG)std::clamp(num(r,"tretrytime",100),80,10000)*(t.retries<4?3:1);}}if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){
+ for(auto h:work)process(h);if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){auto now=GetTickCount64();for(auto& [hw,t]:track){if(!t.retries||now<t.retryDue||t.rule>=profile().rules.size()||!IsWindowVisible(hw))continue;auto w=inspectWindow(hw,nullptr,false);if(w.pid!=t.pid||w.born!=t.born||w.state==1||minimizeProtected(hw)){cancelStartup(hw);continue;}const auto& original=profile().rules[t.rule];if(!canRunRule(original)){t.retries=0;continue;}bool matched;if(num(original,"desktopto")&&t.observedDesktop>=0&&num(original,"imatchvdesk")){auto match=original;match["imatchvdesk"]="0";matched=matches(match,w);}else matched=matches(original,w);if(!matched){t.retries=0;continue;}auto r=geometryRetryRule(original);apply(r,w,false,true);if(t.retries)--t.retries;if(!t.retries)t.visibility=Visibility::Visible;t.retryDue=now+(ULONGLONG)std::clamp(num(r,"tretrytime",100),80,10000)*(t.retries<4?3:1);}}if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){
  auto now=GetTickCount64();bool desktopChanged=false;
  for(auto& [hw,t]:track){if(t.rule>=profile().rules.size()||now<t.desktopDue||t.visibility==Visibility::Hidden)continue;auto& r=profile().rules[t.rule];
   const int wanted=ruleDesktopTarget(r);
   if(!canRunRule(r)||wanted<0||
      (!t.desktopPending&&(wanted==desktopPinTarget||num(r,"desktoptomode")!=1)))continue;
-  t.desktopDue=now+1000;auto w=inspect(hw);if(w.pid!=t.pid||w.born!=t.born)continue;if(w.state==1||minimizeProtected(hw)){cancelStartup(hw);continue;}
+  t.desktopDue=now+1000;auto w=inspectWindow(hw,nullptr,false,false);if(w.pid!=t.pid||w.born!=t.born)continue;if(w.state==1||minimizeProtected(hw)){cancelStartup(hw);continue;}
   const int actual=windowDesktopTarget(hw);
   if(t.desktopPending){
    if(actual==wanted){t.desktopPending=false;t.desktopAttempts=0;t.observedDesktop=actual;}
@@ -149,7 +217,7 @@ void Engine::tick(){posted=false;if(dispatching||displayHold)return;dispatching=
     }
     if(t.desktopAttempts>=12){t.desktopPending=false;if(hr!=S_OK)t.desktopDue=now+5000;}else if(t.desktopPending)t.desktopDue=now+40;
    }else t.desktopPending=false;
-  }else if(wanted!=desktopPinTarget&&num(r,"desktoptomode")==1&&actual>=0&&actual!=desktopPinTarget&&t.observedDesktop>=0&&actual!=t.observedDesktop){
+  }else if(!displayRecovery.learningSuspended(GetTickCount64())&&wanted!=desktopPinTarget&&num(r,"desktoptomode")==1&&actual>=0&&actual!=desktopPinTarget&&t.observedDesktop>=0&&actual!=t.observedDesktop){
    r["desktop"]=desktopCode(actual);t.observedDesktop=actual;desktopChanged=true;
   }
  }
@@ -218,23 +286,75 @@ void Engine::pollLifecycle(){
  }
  for(auto window:closed)finishLifecycle(window);
 }
-void Engine::execute(bool force){if(displayHold){displayExecutePending|=enabled;return;}if(!enabled||dispatching)return;dispatching=true;struct ResetDispatch{bool& flag;~ResetDispatch(){flag=false;}} dispatchGuard{dispatching};reset();for(auto& w:enumerate())process(w.hwnd,force);syncFirstOwnership(*this);note(L"Executed active profile");}
+void Engine::execute(bool force){if(displayHold){displayExecutePending|=enabled;return;}if(!enabled||readOnly)return;if(dispatching){executeQueued=true;executeQueuedForce|=force;wake();return;}force|=executeQueuedForce;executeQueued=executeQueuedForce=false;dispatching=true;struct ResetDispatch{bool& flag;~ResetDispatch(){flag=false;}} dispatchGuard{dispatching};reset();for(auto& w:enumerateWindows(false))process(w.hwnd,force);syncFirstOwnership(*this);note(L"Executed active profile");}
+// Keep established rule ownership/slots instead of clearing them on a mode
+// switch. Full non-display triggers continue to use execute(). A bounded
+// series of fresh geometry checks catches late Explorer/app repositioning.
+void Engine::beginDisplayRecovery(){
+ if(!enabled||readOnly||!num(profile().options,"bGenEnabled",1))return;
+ moveEnded.clear();stopSavedPositions();
+ for(auto& [hw,t]:track){t.displayRecoverySkip=manualMoves.contains(hw);t.displayRestorePending=false;t.requestAt=0;}
+ displayRecovery.start(GetTickCount64());nextReconcile=0;
+ // A formerly unmatched window may now have its final caption/class/state.
+ for(const auto& [hw,t]:track)if(t.rule>=profile().rules.size()&&IsWindowVisible(hw)&&pending.size()<4096)pending.insert(hw);
+ publishPrePlacement(*this);wake();
+}
+bool Engine::recoverGeometry(HWND hw,Track& t,const WindowInfo& w){
+ if(t.displayRecoverySkip||manualMoves.contains(hw)||t.rule>=profile().rules.size()||w.pid!=t.pid||w.born!=t.born||unmanagedExecutable(w.path))return false;
+ const auto& original=profile().rules[t.rule];
+ if(!canRunRule(original)||(!num(original,"moveto")&&!num(original,"sizeto")))return false;
+ if(w.state==1||minimizeProtected(hw)){t.displayRestorePending=true;return false;}
+ auto match=original;
+ if(num(original,"desktopto")&&t.observedDesktop>=0)match["imatchvdesk"]="0";
+ // A rule that itself changed the window state remains valid for recovery.
+ if(num(original,"stateto")&&num(original,"state")==static_cast<int>(w.state))match["matchstate"]="0";
+ WindowInfo candidate=w;
+ if(!t.matchedTitle.empty()&&(!num(original,"titlex",1)||(num(original,"titlextime",2000)!=0&&GetTickCount64()-t.first>static_cast<ULONGLONG>(std::clamp(num(original,"titlextime",2000),0,600000)))))candidate.title=t.matchedTitle;
+ if(!matches(match,candidate))return false;
+ if(displayMissing(original)){t.displayRestorePending=true;return false;}
+ t.displayRestorePending=false;t.requestAt=0;displayWaiting.erase(hw);
+ apply(geometryRetryRule(original),w,false,true);
+ return true;
+}
+void Engine::reapplyDisplayGeometry(){
+ if(displayHold||!enabled||readOnly||!num(profile().options,"bGenEnabled",1))return;
+ // Retry visible unmatched windows as well as existing assignments. Do not
+ // replay non-geometry actions for an already assigned window.
+ for(const auto& [hw,t]:track)if(t.rule>=profile().rules.size()&&IsWindowVisible(hw)&&pending.size()<4096)pending.insert(hw);
+ nextReconcile=0;
+ for(auto& [hw,t]:track){
+  if(t.displayRecoverySkip||t.rule>=profile().rules.size()||t.visibility==Visibility::Hidden)continue;
+  std::wstring cls;if(!eligible(hw,false,&cls))continue;
+  auto w=inspectWindow(hw,&cls,false);recoverGeometry(hw,t,w);
+ }
+}
 void Engine::process(HWND h,bool force){
- if(displayHold||!enabled||readOnly||!num(profile().options,"bGenEnabled",1)||!eligible(h))return;
- auto w=inspect(h);if(!w.born||startup::unmanagedExecutable(w.path))return;auto now=GetTickCount64();auto& t=track[h];bool fresh=t.pid!=w.pid||t.born!=w.born;if(fresh)t={w.pid,w.born,SIZE_MAX,0,now};
+ std::wstring cls;if(displayHold||!enabled||readOnly||!num(profile().options,"bGenEnabled",1)||!eligible(h,false,&cls))return;
+ auto w=inspectWindow(h,&cls,false);if(!w.born||unmanagedExecutable(w.path))return;auto now=GetTickCount64();auto& t=track[h];bool fresh=t.pid!=w.pid||t.born!=w.born;if(fresh)t={w.pid,w.born,SIZE_MAX,0,now};
  // Never rematch a minimized window against another rule or enforce a saved
  // restored/maximized state while the user is minimizing it. Preserve its
  // existing assignment and allow remembered-state rules to record the minimize.
  if(w.state==1||minimizeProtected(h)){
   t.restoredByUser=true;cancelStartup(h);auto& rules=profile().rules;
-  if(w.state==1&&t.rule<rules.size()){auto& old=rules[t.rule];if(get(old,"mwmImported")!="1"&&num(old,"stateto")&&num(old,"statetomode")==1&&!num(old,"lockstate")&&num(old,"state")!=1){old["state"]="1";persist();}}
+  if(!displayRecovery.learningSuspended(GetTickCount64())&&!t.displayRestorePending&&w.state==1&&t.rule<rules.size()){auto& old=rules[t.rule];if(get(old,"mwmImported")!="1"&&num(old,"stateto")&&num(old,"statetomode")==1&&!num(old,"lockstate")&&num(old,"state")!=1){old["state"]="1";persist();}}
   return;
  }
+ if(t.displayRestorePending){t.displayRestorePending=false;if(recoverGeometry(h,t,w)){t.applied=now;return;}if(t.displayRestorePending)return;}
+ if(!force&&displayRecovery.active()&&t.rule<profile().rules.size()&&t.visibility!=Visibility::Hidden&&!t.matchedTitle.empty()&&w.title!=t.matchedTitle){
+  const auto& r=profile().rules[t.rule];
+  const bool recheck=num(r,"titlex",1)&&(num(r,"titlextime",2000)==0||now-t.first<=static_cast<ULONGLONG>(std::clamp(num(r,"titlextime",2000),0,600000)));
+  if(!recheck&&canRunRule(r)){
+   auto retained=r;auto previous=w;previous.title=t.matchedTitle;
+   if(num(r,"desktopto")&&t.observedDesktop>=0)retained["imatchvdesk"]="0";
+   if(num(r,"stateto")&&num(r,"state")==static_cast<int>(w.state))retained["matchstate"]="0";
+   if(matches(retained,previous)){if(num(r,"lockpos")||num(r,"locksize")||num(r,"lockstate"))apply(r,w,true);return;}
+  }
+ }
  const bool reopening=t.visibility==Visibility::Hidden;
- if(!force&&!reopening&&t.rule!=SIZE_MAX&&t.applied&&now-t.applied<180){if(t.title!=w.title||num(profile().rules[t.rule],"lockpos"))pending.insert(h);return;}
+ if(!force&&!reopening&&t.rule<profile().rules.size()&&t.applied&&now-t.applied<180){if(t.title!=w.title||num(profile().rules[t.rule],"lockpos"))pending.insert(h);return;}
  std::optional<WindowInfo> original;
  if(fresh&&w.state==2&&RemovePropW(h,pre::startupMaximizedProp)){original=w;original->state=0;}
- bool titleChanged=!fresh&&t.title!=w.title;t.title=w.title;auto& rules=profile().rules;if(t.rule<rules.size()){auto& old=rules[t.rule];if(!force&&get(old,"mwmImported")!="1"&&num(old,"stateto")&&num(old,"statetomode")==1&&!num(old,"lockstate")&&num(old,"state")!=(int)w.state){old["state"]=std::to_string(w.state);persist();}}
+ bool titleChanged=!fresh&&t.title!=w.title;t.title=w.title;auto& rules=profile().rules;if(t.rule<rules.size()){auto& old=rules[t.rule];if(!force&&!displayRecovery.learningSuspended(GetTickCount64())&&get(old,"mwmImported")!="1"&&num(old,"stateto")&&num(old,"statetomode")==1&&!num(old,"lockstate")&&num(old,"state")!=(int)w.state){old["state"]=std::to_string(w.state);persist();}}
  for(size_t i=0;i<rules.size();i++){auto& r=rules[i];if(!canRunRule(r))continue;
   bool canRecheck=num(r,"titlex",1)&&(num(r,"titlextime",2000)==0||now-t.first<=(ULONGLONG)std::clamp(num(r,"titlextime",2000),0,600000));
   bool retained=t.rule==i&&!force&&titleChanged&&!canRecheck;
@@ -269,13 +389,16 @@ void Engine::process(HWND h,bool force){
    t.slot=0;
    while(used.contains(t.slot))++t.slot;
   }
-  bool assignmentChanged=t.rule!=i;t.rule=i;t.applied=now;if(assignmentChanged)syncFirstOwnership(*this,false);if(!lockOnly){t.retries=num(r,"tretry",1)?8:0;t.retryDue=now+(ULONGLONG)std::clamp(num(r,"tretrytime",100),16,10000);t.desktopPending=ruleDesktopTarget(r)>=0;t.desktopAttempts=0;t.desktopDue=now+100;t.observedDesktop=-1;}apply(r,w,lockOnly);return;
- }displayWaiting.erase(h);bool assignmentChanged=t.rule!=SIZE_MAX;t.rule=SIZE_MAX;t.retries=0;t.desktopPending=false;t.visibility=Visibility::Visible;if(assignmentChanged)syncFirstOwnership(*this,false);
+  bool assignmentChanged=t.rule!=i;if(assignmentChanged){t.displayRestorePending=false;t.matchedTitle=w.title;}else if(!retained)t.matchedTitle=w.title;t.rule=i;t.applied=now;if(assignmentChanged)syncFirstOwnership(*this,false);if(!lockOnly){t.retries=num(r,"tretry",1)?8:0;t.retryDue=now+(ULONGLONG)std::clamp(num(r,"tretrytime",100),16,10000);t.desktopPending=ruleDesktopTarget(r)>=0;t.desktopAttempts=0;t.desktopDue=now+100;t.observedDesktop=-1;}apply(r,w,lockOnly);return;
+ }displayWaiting.erase(h);bool assignmentChanged=t.rule!=SIZE_MAX;t.rule=SIZE_MAX;t.displayRestorePending=false;t.retries=0;t.desktopPending=false;t.visibility=Visibility::Visible;if(assignmentChanged)syncFirstOwnership(*this,false);
 }
-static bool sameWindowProcess(const WindowInfo& w){DWORD pid=0;if(!IsWindow(w.hwnd)||!GetWindowThreadProcessId(w.hwnd,&pid)||pid!=w.pid||!w.born)return false;HANDLE p=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);if(!p)return false;FILETIME c,e,k,u;bool valid=GetProcessTimes(p,&c,&e,&k,&u)&&stamp(c)==w.born;CloseHandle(p);return valid;}
+static bool sameWindowProcess(const WindowInfo& w){
+ DWORD pid=0;if(!IsWindow(w.hwnd)||!GetWindowThreadProcessId(w.hwnd,&pid)||pid!=w.pid||!w.born)return false;
+ WindowInfo current;return inspectIdentity(w.hwnd,current,false)&&current.pid==w.pid&&current.born==w.born;
+}
 void Engine::apply(const Fields& r,const WindowInfo& w,bool lockOnly,bool retry,bool beforeShow){
  HWND h=w.hwnd;
- if(displayHold||startup::unmanagedExecutable(w.path)||!sameWindowProcess(w)||w.state==1||minimizeProtected(h)||(beforeShow&&IsWindowVisible(h)))return;
+ if(displayHold||unmanagedExecutable(w.path)||!sameWindowProcess(w)||w.state==1||minimizeProtected(h)||(beforeShow&&IsWindowVisible(h)))return;
  const bool imported=get(r,"mwmImported")=="1";
  bool move=num(r,"moveto")&&(!lockOnly||num(r,"lockpos"));
  bool size=num(r,"sizeto")&&(!lockOnly||num(r,"locksize"));
@@ -291,6 +414,12 @@ void Engine::apply(const Fields& r,const WindowInfo& w,bool lockOnly,bool retry,
  if(!GetWindowRect(h,&rc))return;
  WINDOWPLACEMENT wp{sizeof wp};
  const bool placed=GetWindowPlacement(h,&wp)!=0;
+ if(placed&&w.state==2&&(move||size)){
+  rc=wp.rcNormalPosition;
+  MONITORINFO source{sizeof source};
+  if(!(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)&&GetMonitorInfoW(MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&source))
+   OffsetRect(&rc,source.rcWork.left-source.rcMonitor.left,source.rcWork.top-source.rcMonitor.top);
+ }
  int x=rc.left,y=rc.top,ww=rc.right-rc.left,hh=rc.bottom-rc.top;
  if(size&&(sm==0||(!imported&&sm==1))){
   ww=std::clamp(num(r,"w",ww),64,32768);
@@ -365,7 +494,7 @@ void Engine::apply(const Fields& r,const WindowInfo& w,bool lockOnly,bool retry,
  }else{
  RECT destination{x,y,x+ww,y+hh};auto now=GetTickCount64();
  bool queued=!lockOnly&&request!=track.end()&&request->second.visibility!=Visibility::Reopening&&startup::recentDuplicate(request->second.requestAt,now,request->second.lastRequestFlags==flags&&EqualRect(&request->second.lastRequested,&destination));
- if(!queued){note(std::wstring(beforeShow?L"Hidden placement request: ":retry?L"Geometry retry request: ":L"Geometry request: ")+(IsWindowVisible(h)?L"[visible] ":L"[hidden] ")+w.title+L" ("+std::to_wstring(rc.left)+L","+std::to_wstring(rc.top)+L"; "+std::to_wstring(rc.right-rc.left)+L"×"+std::to_wstring(rc.bottom-rc.top)+L") → ("+std::to_wstring(x)+L","+std::to_wstring(y)+L"; "+std::to_wstring(ww)+L"×"+std::to_wstring(hh)+L")");if(!SetWindowPos(h,nullptr,x,y,ww,hh,flags))note(L"SetWindowPos failed ("+std::to_wstring(GetLastError())+L"): "+w.title);else if(request!=track.end()){request->second.lastRequested=destination;request->second.lastRequestFlags=flags;request->second.requestAt=now;}}}}else if((move||size)&&placed&&w.state!=0){MONITORINFO mi{sizeof mi};RECT target{x,y,x+ww,y+hh};GetMonitorInfoW(display&&move?MonitorFromRect(&target,MONITOR_DEFAULTTONEAREST):MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi);int dx=(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)?0:mi.rcWork.left-mi.rcMonitor.left,dy=(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)?0:mi.rcWork.top-mi.rcMonitor.top;auto& a=wp.rcNormalPosition;int oldw=a.right-a.left,oldh=a.bottom-a.top;if(move){a.left=x-dx;a.top=y-dy;}a.right=a.left+(size?ww:oldw);a.bottom=a.top+(size?hh:oldh);wp.flags|=WPF_ASYNCWINDOWPLACEMENT;if(minimizeProtected(h))return;if(!SetWindowPlacement(h,&wp))note(L"SetWindowPlacement failed ("+std::to_wstring(GetLastError())+L"): "+w.title);}if(minimizeProtected(h))return;const int wanted=ruleDesktopTarget(r);
+ if(!queued){note(std::wstring(beforeShow?L"Hidden placement request: ":retry?L"Geometry retry request: ":L"Geometry request: ")+(IsWindowVisible(h)?L"[visible] ":L"[hidden] ")+w.title+L" ("+std::to_wstring(rc.left)+L","+std::to_wstring(rc.top)+L"; "+std::to_wstring(rc.right-rc.left)+L"×"+std::to_wstring(rc.bottom-rc.top)+L") → ("+std::to_wstring(x)+L","+std::to_wstring(y)+L"; "+std::to_wstring(ww)+L"×"+std::to_wstring(hh)+L")");if(!SetWindowPos(h,nullptr,x,y,ww,hh,flags)){const auto error=GetLastError();if(retry&&displayRecovery.learningSuspended(GetTickCount64()))runtime::log("display-set-window-pos-failed",error);note(L"SetWindowPos failed ("+std::to_wstring(error)+L"): "+w.title);}else if(request!=track.end()){request->second.lastRequested=destination;request->second.lastRequestFlags=flags;request->second.requestAt=now;}}}}else if((move||size)&&placed&&w.state!=0){MONITORINFO mi{sizeof mi};RECT target{x,y,x+ww,y+hh};GetMonitorInfoW(move?MonitorFromRect(&target,MONITOR_DEFAULTTONEAREST):MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&mi);int dx=(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)?0:mi.rcWork.left-mi.rcMonitor.left,dy=(GetWindowLongPtrW(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)?0:mi.rcWork.top-mi.rcMonitor.top;auto& a=wp.rcNormalPosition;const RECT previous=a;int oldw=a.right-a.left,oldh=a.bottom-a.top;if(move){a.left=x-dx;a.top=y-dy;}a.right=a.left+(size?ww:oldw);a.bottom=a.top+(size?hh:oldh);wp.flags|=WPF_ASYNCWINDOWPLACEMENT;if(minimizeProtected(h))return;if(!EqualRect(&previous,&a)&&!SetWindowPlacement(h,&wp)){const auto error=GetLastError();if(retry&&displayRecovery.learningSuspended(GetTickCount64()))runtime::log("display-set-window-placement-failed",error);note(L"SetWindowPlacement failed ("+std::to_wstring(error)+L"): "+w.title);}}if(minimizeProtected(h))return;const int wanted=ruleDesktopTarget(r);
 if(!lockOnly&&wanted>=0){
  const auto hr=placeVirtualDesktop(h,wanted);
  if(auto it=track.find(h);it!=track.end()){
@@ -408,7 +537,17 @@ if(!retry&&!minimizeProtected(h)&&(track.find(h)==track.end()||!track.find(h)->s
 }
 bool Engine::persist(){publishPrePlacement(*this);if(readOnly)return false;try{config->options["active"]=std::to_string(active);config->options["enabled"]=enabled?"1":"0";saveFile(configPath(),encode(*config));return true;}catch(const std::exception& e){note(wide(e.what()));return false;}}
 void Engine::updateLayout(){if(readOnly)return;size_t n=0;std::set<size_t> seen;for(auto& w:enumerate()){auto& rules=profile().rules;for(size_t i=0;i<rules.size();i++){auto& r=rules[i];if(seen.count(i)||!matches(r,w))continue;auto snap=capture(w);for(auto key:{"x","y","w","h","state"})r[key]=snap[key];captureDisplayPosition(r,snap);seen.insert(i);n++;break;}}persist();note(L"Updated layout for "+std::to_wstring(n)+L" rules");}
-void Engine::remember(HWND h){auto w=inspect(h);if(w.born&&eligible(h)&&!w.title.empty()&&!startup::unmanagedExecutable(w.path)){auto r=capture(w);int vd=windowDesktopIndex(h);if(vd>=0)r["desktop"]=desktopCode(vd);r["movetomode"]="1";r["sizetomode"]="1";r["ignifex"]="1";r["ignifexnum"]="1";applyCapturedRuleDefaults(profile(),r);markRuleCreated(r);profile().rules.push_back(std::move(r));persist();note(L"Captured: "+w.title);}}
+void Engine::remember(HWND h){auto w=inspect(h);if(w.born&&eligible(h)&&!w.title.empty()&&!unmanagedExecutable(w.path)){auto r=capture(w);int vd=windowDesktopIndex(h);if(vd>=0)r["desktop"]=desktopCode(vd);r["movetomode"]="1";r["sizetomode"]="1";r["ignifex"]="1";r["ignifexnum"]="1";applyCapturedRuleDefaults(profile(),r);markRuleCreated(r);profile().rules.push_back(std::move(r));persist();note(L"Captured: "+w.title);}}
+void Engine::refreshCompatibilityExclusions(){
+ // Drop only excluded windows from tracking; never reapply unrelated rules.
+ std::set<std::pair<DWORD,uint64_t>> excludedIdentities;
+ std::set<HWND> excluded;
+ for(const auto& [hw,t]:track){auto w=inspect(hw);if(w.pid==t.pid&&w.born==t.born&&unmanagedExecutable(w.path)){excluded.insert(hw);excludedIdentities.emplace(w.pid,w.born);}}
+ for(const auto& [hw,t]:lifecycle){auto w=inspect(hw);if(w.pid==t.pid&&w.born==t.born&&unmanagedExecutable(w.path)){excluded.insert(hw);excludedIdentities.emplace(w.pid,w.born);}}
+ for(auto hw:excluded){track.erase(hw);lifecycle.erase(hw);pending.erase(hw);early.erase(hw);shown.erase(hw);moveEnded.erase(hw);displayWaiting.erase(hw);minimizing.erase(hw);}
+ std::erase_if(closing,[&](const auto& state){return excludedIdentities.contains({state.pid,state.born});});
+ nextReconcile=0;syncFirstOwnership(*this);wake();
+}
 void Engine::restoreStyles(){for(auto& [h,v]:styles){auto w=inspect(h);if(w.pid==v.first.pid&&w.born==v.first.born){SetWindowLongPtrW(h,GWL_EXSTYLE,v.second);SetWindowPos(h,nullptr,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_ASYNCWINDOWPOS);}}styles.clear();}
 
 }

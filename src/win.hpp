@@ -17,6 +17,8 @@
 #include <deque>
 #include "core.hpp"
 #include "startup_policy.hpp"
+#include "compatibility_exclusions.hpp"
+#include "recovery_policy.hpp"
 namespace mwm {
 // Use Windows' configured message font, at the actual monitor DPI.
 inline LOGFONTW systemLogFont(UINT dpi,int weight=FW_DONTCARE){
@@ -50,6 +52,13 @@ inline bool rememberDialogPlacement(HWND h,Fields& options,const std::string& pr
 
 std::wstring wide(const std::string&);
 std::string narrow(const std::wstring&);
+// Accessed only by the host UI/engine thread. The hook DLL uses its own
+// read-only, versioned snapshot rather than reading a configuration file.
+inline std::vector<std::wstring> compatibilityExclusions;
+inline bool executableEqual(std::wstring_view a,std::wstring_view b){return !a.empty()&&!b.empty()&&CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;}
+inline bool unmanagedExecutable(std::wstring_view path){return startup::unmanagedExecutable(path)||compatibility::contains(compatibilityExclusions,path,executableEqual);}
+inline void loadCompatibilityExclusions(const Config& config){compatibilityExclusions=compatibility::parse(wide(get(config.options,compatibility::optionKey)),executableEqual);}
+
 std::filesystem::path configPath();
 std::vector<uint8_t> readFile(const std::filesystem::path&);
 void saveFile(const std::filesystem::path&,const std::string&);
@@ -103,7 +112,7 @@ Fields capture(const WindowInfo&);
 struct Engine {
  HWND host{}; Config* config{}; size_t active{}; bool enabled=true,readOnly=false,displayHold=false,displayExecutePending=false; std::vector<HWINEVENTHOOK> hooks;
  enum class Visibility { Visible, Hidden, Reopening };
- struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{};};
+ struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{}; bool displayRecoverySkip{},displayRestorePending{};std::wstring matchedTitle;};
  std::unordered_map<HWND,Track> track;std::unordered_map<HWND,ULONGLONG> minimizing;
  struct Lifecycle { DWORD pid{};uint64_t born{};std::string ruleId;int desktop=-1;bool openPending{},closed{}; };
  std::unordered_map<HWND,Lifecycle> lifecycle;
@@ -113,7 +122,9 @@ struct Engine {
  void queueLifecycleClose(HWND,bool removed=false);
  void runWindowCommands(const Fields&,const std::string&,int);
  std::unordered_map<HWND,std::pair<WindowInfo,LONG_PTR>> styles;
- std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown,displayWaiting; ULONGLONG nextDisplayRetry{};bool dispatching=false,posted=false; ULONGLONG nextReconcile{};
- bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);void apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false);void restoreStyles();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();
+ recovery::GeometryPasses displayRecovery;
+ void beginDisplayRecovery();void reapplyDisplayGeometry();bool recoverGeometry(HWND,Track&,const WindowInfo&);
+ std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown,displayWaiting,manualMoves; ULONGLONG nextDisplayRetry{};bool dispatching=false,posted=false,executeQueued=false,executeQueuedForce=false; ULONGLONG nextReconcile{};
+ bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);void apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false);void restoreStyles();void refreshCompatibilityExclusions();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();
 };
 }
