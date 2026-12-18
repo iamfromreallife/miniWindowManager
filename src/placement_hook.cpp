@@ -1,5 +1,6 @@
 #include "secondary_window_win.hpp"
 #include "placement_shared.hpp"
+#include "tray_menu_win.hpp"
 #include "match_expression.hpp"
 #include "startup_policy.hpp"
 #include "startup_caption_win.hpp"
@@ -130,8 +131,10 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
  if(snapshotExcludes(snap))return Ineligible;
  if(startup&&!sameStartupRules(snap,*startup))return StaleSnapshot;
  DWORD style=static_cast<DWORD>(cs->style);
- if((style&WS_CHILD)||(style&(WS_MINIMIZE|WS_MAXIMIZE))||(cs->dwExStyle&WS_EX_NOACTIVATE))return Ineligible;
+ if(style&(WS_CHILD|WS_MINIMIZE|WS_MAXIMIZE))return Ineligible;
  if(!cl||cl>=chars-1)return ClassUnavailable;if(mwm::startup::nativePopupMenuClass(cls)||shellClass(cls))return Ineligible;
+ if(snap->excludeTrayMenus&&mwm::trayMenu::excluded(hw,cls,cs,!late||!IsWindowVisible(hw)))return Ineligible;
+ if(cs->dwExStyle&WS_EX_NOACTIVATE)return Ineligible;
  bool titleKnown=false;if(!late&&unicode&&cs->lpszName&&!IS_INTRESOURCE(cs->lpszName)){int n=0;while(n<2047&&cs->lpszName[n]){title[n]=cs->lpszName[n];++n;}titleKnown=n>0&&n<2047;}
  // This hook runs on the target window's own GUI thread. Read the default
  // stored caption without dispatching WM_GETTEXT to application callbacks.
@@ -490,6 +493,7 @@ bool handleReopening(const CWPRETSTRUCT& message){__try{
  const HWND h=message.hwnd;
  const auto position=message.message==WM_WINDOWPOSCHANGED?reinterpret_cast<const WINDOWPOS*>(message.lParam):nullptr;
  if(position&&(position->flags&SWP_HIDEWINDOW)&&!IsWindowVisible(h)&&!IsIconic(h)&&GetAncestor(h,GA_ROOT)==h){
+  mwm::trayMenu::clear(h);
   if(!hiddenEntry(h))hiddenWindows[hiddenCursor++%128]=h;
   return false;
  }
@@ -573,7 +577,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
     }
     if(data->message==WM_NCDESTROY||data->message==WM_ENTERSIZEMOVE||(data->message==WM_CREATE&&data->lResult==-1)||(data->message==WM_NCCREATE&&!data->lResult)){
      forget(data->hwnd);
-     if(data->message==WM_NCDESTROY)forgetHidden(data->hwnd);
+     if(data->message==WM_NCDESTROY){mwm::trayMenu::clear(data->hwnd);forgetHidden(data->hwnd);}
     }
     else {
      if(handleReopening(*data))return lastError.next(code,wp,lp);

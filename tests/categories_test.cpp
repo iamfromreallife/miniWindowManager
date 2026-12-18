@@ -94,7 +94,42 @@ static void testProfileCopyTransaction(){
     assert(encode(live)==before);
     std::cout<<"Profile copy transaction and both-profile reload tests passed\n";
 }
+static void testRemoveMembers(){
+    Profile p;for(int i=0;i<8;++i)p.rules.push_back({{"name",std::to_string(i)},{"mwmIconId",std::to_string(i)},{"mwmEnabled",i%2?"1":"0"},{"x","123"}});
+    const int a=cat::add(p,"A"),b=cat::add(p,"B");
+    cat::setMembership(p.rules[1],a);cat::setMembership(p.rules[3],a);cat::setMembership(p.rules[4],b);cat::setMembership(p.rules[6],b);
+    p.rules[5]["mwmCategory"]="999";
+    p.extra[cat::key(b,"collapsed")]="1";p.options["default.mwmCategory"]=std::to_string(a);
+    const std::vector<size_t> order{7,6,5,4,3,2,1,0};
+    auto oldRoots=cat::roots(p,cat::read(p),order);
+    assert(cat::moveRoot(oldRoots,{SIZE_MAX,a},{2,0},false));cat::saveSlots(p,oldRoots);
+    const auto before=p;
+    assert(!cat::removeMembers(p,order,{0,7,SIZE_MAX}));assert(p.rules==before.rules&&p.extra==before.extra);
+    assert(cat::removeMembers(p,order,{1}));auto expected=before.rules;expected[1].erase("mwmCategory");assert(p.rules==expected);
+    assert(cat::removeMembers(p,order,{0,3,4,5,4,SIZE_MAX}));for(auto i:{3,4,5})expected[i].erase("mwmCategory");assert(p.rules==expected);
+    assert(p.options==before.options);assert(cat::read(p).size()==2);assert(cat::find(cat::read(p),b)->collapsed);
+    auto roots=cat::roots(p,cat::read(p),order);std::vector<size_t> rootOrder;for(auto n:roots)if(!n.folder())rootOrder.push_back(n.rule);
+    assert((rootOrder==std::vector<size_t>{7,5,4,3,2,1,0}));
+    std::erase_if(roots,[](auto n){return !n.folder()&&(n.rule==1||n.rule==3||n.rule==4);});assert(roots==oldRoots);
+    Config c;c.profiles={p};const auto decoded=decode(encode(c));assert(decoded.profiles[0].rules==p.rules&&decoded.profiles[0].extra==p.extra);
+    assert(!cat::removeMembers(p,order,{1,3,4,5}));
+    assert(cat::removeMembers(p,order,{6}));assert(cat::read(p).size()==2);for(auto& r:p.rules)assert(!r.contains("mwmCategory"));
+    std::mt19937 rng(108);
+    for(int trial=0;trial<1000;++trial){
+        Profile f;const int n=2+rng()%30;for(int i=0;i<n;++i)f.rules.push_back({{"name",std::to_string(i)}});
+        cat::add(f,"A");cat::add(f,"B");std::vector<size_t> sorted(n);std::iota(sorted.begin(),sorted.end(),0);std::shuffle(sorted.begin(),sorted.end(),rng);
+        std::vector<size_t> selected;for(int i=0;i<n;++i){cat::setMembership(f.rules[i],rng()%3);if(rng()%2)selected.push_back(i);}
+        auto cats=cat::read(f);auto old=cat::roots(f,cats,sorted);auto expected=f.rules;bool changed=false;
+        std::vector<size_t> detached;for(auto i:selected){if(cat::membership(f,cats,i))detached.push_back(i);changed|=expected[i].erase("mwmCategory")!=0;}
+        assert(cat::removeMembers(f,sorted,selected)==changed);assert(f.rules==expected);
+        auto actual=cat::roots(f,cat::read(f),sorted);std::vector<size_t> rootOrder;for(auto node:actual)if(!node.folder())rootOrder.push_back(node.rule);
+        auto rootExpected=sorted;std::erase_if(rootExpected,[&](size_t i){return cat::membership(f,cats,i)!=0;});assert(rootOrder==rootExpected);
+        std::erase_if(actual,[&](auto node){return !node.folder()&&std::find(detached.begin(),detached.end(),node.rule)!=detached.end();});assert(actual==old);
+    }
+    std::cout<<"Remove from all categories passed: single, multiple, mixed, and 1000 randomized cases\n";
+}
 int main(){
+    testRemoveMembers();
     testProfileCopy();
     testProfileCopyTransaction();
     Profile p;for(int i=0;i<6;++i)p.rules.push_back({{"name",std::to_string(i)},{"mwmEnabled","1"}});

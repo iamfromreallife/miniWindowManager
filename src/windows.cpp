@@ -4,6 +4,7 @@
 #include "startup_policy.hpp"
 #include "startup_caption_win.hpp"
 #include "placement_shared.hpp"
+#include "tray_menu_win.hpp"
 #include "identity_cache.hpp"
 #include "runtime_recovery.hpp"
 #include <memory>
@@ -69,11 +70,15 @@ static WindowInfo inspectWindow(HWND h,const std::wstring* knownClass,bool geome
  return w;
 }
 WindowInfo inspect(HWND h){return inspectWindow(h,nullptr,true);}
+static bool excludedTrayMenu(HWND h,std::wstring_view cls){
+ return excludeTrayMenus&&trayMenu::excluded(h,cls);
+}
 static bool eligible(HWND h,bool beforeShow=false,std::wstring* knownClass=nullptr){
  if((!beforeShow&&!IsWindowVisible(h))||GetAncestor(h,GA_ROOT)!=h||h==GetShellWindow())return false;
  DWORD cloaked=0;if(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof cloaked))&&cloaked){if(cloaked!=DWM_CLOAKED_SHELL||!windowHasDesktop(h))return false;}
  wchar_t buffer[512]{};const int n=GetClassNameW(h,buffer,ARRAYSIZE(buffer));const std::wstring_view c(buffer,n>0?static_cast<size_t>(n):0);
  if(startup::nativePopupMenuClass(c)||c==L"Progman"||c==L"WorkerW"||c==L"Shell_TrayWnd"||c==L"Shell_SecondaryTrayWnd"||c==L"Windows.UI.Core.CoreWindow"||c==L"XamlExplorerHostIslandWindow")return false;
+ if(excludedTrayMenu(h,c))return false;
  if(knownClass)knownClass->assign(c);return true;
 }
 bool isRuleTarget(HWND h){
@@ -129,7 +134,7 @@ void Engine::queue(HWND h,DWORD e){
  if(e==EVENT_OBJECT_HIDE){
   // Closing to the tray hides a live HWND; its process need not terminate.
   // Desktop cloaking and minimizing do not count as closing the window.
-  if(!IsWindowVisible(h)&&!minimizeProtected(h))queueLifecycleClose(h);
+  if(!IsWindowVisible(h)){trayMenu::clear(h);if(!minimizeProtected(h))queueLifecycleClose(h);}
   if(auto it=track.find(h);it!=track.end()&&it->second.rule!=SIZE_MAX&&!minimizeProtected(h)){
    auto& tracked=it->second;
    tracked.visibility=Visibility::Hidden;
@@ -141,6 +146,11 @@ void Engine::queue(HWND h,DWORD e){
  }
  if(e==EVENT_SYSTEM_MINIMIZESTART){if(minimizing.size()<4096||minimizing.count(h))minimizing[h]=GetTickCount64();cancelStartup(h);if(pending.size()<4096)pending.insert(h);wake();return;}
  if(e==EVENT_SYSTEM_MINIMIZEEND){minimizing.erase(h);cancelStartup(h);refreshSavedPositionSample(h);auto it=track.find(h);if(it!=track.end())it->second.restoredByUser=true;}
+ // Capture popup origin before the pointer moves, even with instant placement off.
+ if(excludeTrayMenus&&(e==EVENT_OBJECT_SHOW||e==EVENT_OBJECT_CREATE)&&
+    trayMenu::excluded(h,windowClass(h),nullptr,true)){
+  cancelStartup(h);return;
+ }
  if(e==EVENT_OBJECT_SHOW&&shown.size()<4096)shown.insert(h);
  if(e==EVENT_SYSTEM_MOVESIZEEND){
   const bool manual=manualMoves.erase(h)!=0;
@@ -197,7 +207,7 @@ void Engine::tick(){posted=false;if(dispatching||displayHold)return;if(executeQu
  // Apply rules to first-show events before scanning retries or unrelated updates.
  auto newlyShown=std::move(shown);shown.clear();
  for(auto h:newlyShown){work.erase(h);process(h);}
- for(auto h:work)process(h);if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){auto now=GetTickCount64();for(auto& [hw,t]:track){if(!t.retries||now<t.retryDue||t.rule>=profile().rules.size()||!IsWindowVisible(hw))continue;auto w=inspectWindow(hw,nullptr,false);if(w.pid!=t.pid||w.born!=t.born||w.state==1||minimizeProtected(hw)){cancelStartup(hw);continue;}const auto& original=profile().rules[t.rule];if(!canRunRule(original)){t.retries=0;continue;}bool matched;if(num(original,"desktopto")&&t.observedDesktop>=0&&num(original,"imatchvdesk")){auto match=original;match["imatchvdesk"]="0";matched=matches(match,w);}else matched=matches(original,w);if(!matched){t.retries=0;continue;}auto r=geometryRetryRule(original);apply(r,w,false,true);if(t.retries)--t.retries;if(!t.retries)t.visibility=Visibility::Visible;t.retryDue=now+(ULONGLONG)std::clamp(num(r,"tretrytime",100),80,10000)*(t.retries<4?3:1);}}if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){
+ for(auto h:work)process(h);if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){auto now=GetTickCount64();for(auto& [hw,t]:track){if(!t.retries||now<t.retryDue||t.rule>=profile().rules.size()||!IsWindowVisible(hw))continue;if(excludeTrayMenus&&trayMenu::marked(hw)){cancelStartup(hw);continue;}auto w=inspectWindow(hw,nullptr,false);if(w.pid!=t.pid||w.born!=t.born||w.state==1||minimizeProtected(hw)){cancelStartup(hw);continue;}const auto& original=profile().rules[t.rule];if(!canRunRule(original)){t.retries=0;continue;}bool matched;if(num(original,"desktopto")&&t.observedDesktop>=0&&num(original,"imatchvdesk")){auto match=original;match["imatchvdesk"]="0";matched=matches(match,w);}else matched=matches(original,w);if(!matched){t.retries=0;continue;}auto r=geometryRetryRule(original);apply(r,w,false,true);if(t.retries)--t.retries;if(!t.retries)t.visibility=Visibility::Visible;t.retryDue=now+(ULONGLONG)std::clamp(num(r,"tretrytime",100),80,10000)*(t.retries<4?3:1);}}if(enabled&&!readOnly&&num(profile().options,"bGenEnabled",1)){
  auto now=GetTickCount64();bool desktopChanged=false;
  for(auto& [hw,t]:track){if(t.rule>=profile().rules.size()||now<t.desktopDue||t.visibility==Visibility::Hidden)continue;auto& r=profile().rules[t.rule];
   const int wanted=ruleDesktopTarget(r);
@@ -398,7 +408,7 @@ static bool sameWindowProcess(const WindowInfo& w){
 }
 void Engine::apply(const Fields& r,const WindowInfo& w,bool lockOnly,bool retry,bool beforeShow){
  HWND h=w.hwnd;
- if(displayHold||unmanagedExecutable(w.path)||!sameWindowProcess(w)||w.state==1||minimizeProtected(h)||(beforeShow&&IsWindowVisible(h)))return;
+ if(displayHold||unmanagedExecutable(w.path)||!sameWindowProcess(w)||excludedTrayMenu(h,w.cls)||w.state==1||minimizeProtected(h)||(beforeShow&&IsWindowVisible(h)))return;
  const bool imported=get(r,"mwmImported")=="1";
  bool move=num(r,"moveto")&&(!lockOnly||num(r,"lockpos"));
  bool size=num(r,"sizeto")&&(!lockOnly||num(r,"locksize"));
@@ -544,6 +554,14 @@ void Engine::refreshCompatibilityExclusions(){
  std::set<HWND> excluded;
  for(const auto& [hw,t]:track){auto w=inspect(hw);if(w.pid==t.pid&&w.born==t.born&&unmanagedExecutable(w.path)){excluded.insert(hw);excludedIdentities.emplace(w.pid,w.born);}}
  for(const auto& [hw,t]:lifecycle){auto w=inspect(hw);if(w.pid==t.pid&&w.born==t.born&&unmanagedExecutable(w.path)){excluded.insert(hw);excludedIdentities.emplace(w.pid,w.born);}}
+ // A menu exemption is per window. Do not discard other windows or close
+ // actions belonging to the same executable.
+ if(excludeTrayMenus){
+  const auto collect=[&](const auto& windows){
+   for(const auto& [hw,state]:windows)if(IsWindow(hw)&&excludedTrayMenu(hw,windowClass(hw)))excluded.insert(hw);
+  };
+  collect(track);collect(lifecycle);
+ }
  for(auto hw:excluded){track.erase(hw);lifecycle.erase(hw);pending.erase(hw);early.erase(hw);shown.erase(hw);moveEnded.erase(hw);displayWaiting.erase(hw);minimizing.erase(hw);}
  std::erase_if(closing,[&](const auto& state){return excludedIdentities.contains({state.pid,state.born});});
  nextReconcile=0;syncFirstOwnership(*this);wake();

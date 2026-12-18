@@ -44,7 +44,7 @@ constexpr UINT flashInterval=160;
 LRESULT CALLBACK profileEditProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 LRESULT CALLBACK ruleRenameProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 constexpr int IDC_PROFILE_MORE=206, PROFILE_FIRST=1000, PROFILE_LIMIT=60000;
-constexpr wchar_t appVersion[]=L"v0.1.107";
+constexpr wchar_t appVersion[]=L"v0.1.109";
 
 HWND screenCaptureHost{};
 bool printScreenHeld=false;
@@ -157,7 +157,8 @@ constexpr wchar_t settingsClass[]=L"miniWindowManager.Settings";
 constexpr int SETTINGS_THEME=30;
 constexpr int SETTINGS_STARTUP=31, SETTINGS_ADMIN=32, SETTINGS_LANGUAGE=33, SETTINGS_OPEN_HOTKEY=34;
 constexpr int SETTINGS_EXCLUSIONS=35, SETTINGS_ADD_EXCLUSION=36, SETTINGS_REMOVE_EXCLUSION=37;
-constexpr int settingsContentWidth=420,settingsContentHeight=368;
+constexpr int SETTINGS_TRAY_MENUS=38;
+constexpr int settingsContentWidth=420,settingsContentHeight=392;
 constexpr int previousSettingsContentHeight=364;
 constexpr int previousSettingsContentWidth=516;
 // The same minimum is used for interactive resizing and saved placement.
@@ -1126,9 +1127,10 @@ struct App {
         setCombo(SETTINGS_THEME,mode=="dark"?2:mode=="light"?1:0);
         auto language=get(c.options,"language","system");
         setCombo(SETTINGS_LANGUAGE,language=="en"?1:language=="pt-PT"?2:0);
+        setCheck(SETTINGS_TRAY_MENUS,excludeTrayMenus?BST_CHECKED:BST_UNCHECKED);
         setCheck(SETTINGS_STARTUP,startWithWindows?BST_CHECKED:BST_UNCHECKED);
         setCheck(SETTINGS_ADMIN,num(c.options,"runAsAdmin")?BST_CHECKED:BST_UNCHECKED);
-        for(int id:{101,24,SETTINGS_THEME,SETTINGS_LANGUAGE,SETTINGS_OPEN_HOTKEY})setEnabled(id,!readOnly);
+        for(int id:{101,24,SETTINGS_TRAY_MENUS,SETTINGS_THEME,SETTINGS_LANGUAGE,SETTINGS_OPEN_HOTKEY})setEnabled(id,!readOnly);
         for(int id:{SETTINGS_STARTUP,SETTINGS_ADMIN})setEnabled(id,!readOnly&&SUCCEEDED(startupStatus));
         setEnabled(102,engine.enabled&&!readOnly);
         setEnabled(SETTINGS_ADD_EXCLUSION,!readOnly&&compatibilityExclusions.size()<compatibility::capacity);
@@ -1278,6 +1280,25 @@ struct App {
             case 102: engine.execute(true); say(tr(L"Executed active profile.")); break;
             case 23: {std::wstring logs=std::wstring(L"miniWindowManager ")+appVersion+L"\r\n"+prePlacementDiagnostics()+L"\r\n"+virtualDesktopDiagnostics()+tr(L"\r\nHost engine events\r\n");for(const auto& line:engine.log)logs+=line+L"\r\n";logs=redactDiagnostic(std::move(logs));editText(settings,tr(L"Engine diagnostics (read only)"),logs);break;}
             case 24: if(permitted()){c.options["prePlacement"]=IsDlgButtonChecked(settings,24)==BST_CHECKED?"1":"0";save();say(num(c.options,"prePlacement")?tr(L"Instant placement enabled (where supported)."):tr(L"Instant placement disabled."));} break;
+            case SETTINGS_TRAY_MENUS: {
+                if(!permitted())break;
+                const bool next=IsDlgButtonChecked(settings,cmd)==BST_CHECKED;
+                if(next==excludeTrayMenus)break;
+                const bool hadKey=c.options.contains(trayMenu::optionKey);
+                const auto old=get(c.options,trayMenu::optionKey);
+                c.options[trayMenu::optionKey]=next?"1":"0";
+                excludeTrayMenus=next;
+                if(!engine.persist()){
+                    excludeTrayMenus=!next;
+                    if(hadKey)c.options[trayMenu::optionKey]=old;
+                    else c.options.erase(trayMenu::optionKey);
+                    publishPrePlacement(engine);
+                    say(tr(L"Configuration was not saved — inspect Diagnostics."));
+                    break;
+                }
+                engine.refreshCompatibilityExclusions();
+                break;
+            }
             case SETTINGS_THEME: {
                 const auto index=SendDlgItemMessageW(settings,SETTINGS_THEME,CB_GETCURSEL,0,0);
                 constexpr const char* modes[]={"system","light","dark"};
@@ -2448,19 +2469,23 @@ struct App {
         if(create){name=tr(L"New category");if(!editText(h,tr(L"Move to new category"),name,true)||quitting||engine.active!=active||!permitted())return;name=cleanCategoryName(std::move(name));}
         auto& p=profile();auto cats=categories::read(p);
         if(create&&!categoryNameAvailable(cats,name)){say(tr(L"Category name is empty or already exists."));return;}
-        if(!create&&!categories::find(cats,destination))return;
+        const bool detach=!create&&destination==0;
+        if(!create&&!detach&&!categories::find(cats,destination))return;
         std::vector<size_t> indices;for(size_t i=0;i<p.rules.size();++i){const auto id=get(p.rules[i],"mwmIconId");if(!id.empty()&&std::find(ids.begin(),ids.end(),id)!=ids.end())indices.push_back(i);}
         if(indices.empty())return;
         auto previousExtra=p.extra;
         // Save exact fields for rollback, including any legacy/orphan value.
         std::vector<Fields> previous;previous.reserve(indices.size());for(auto i:indices)previous.push_back(p.rules[i]);
         if(create)destination=categories::add(p,narrow(name));
-        if(!destination||!categories::moveMembers(p,orderedRules(),indices,destination)){p.extra=std::move(previousExtra);return;}
+        const auto order=orderedRules();
+        const bool changed=detach?categories::removeMembers(p,order,indices):
+            destination&&categories::moveMembers(p,order,indices,destination);
+        if(!changed){p.extra=std::move(previousExtra);return;}
         if(!engine.persist()){
             p.extra=std::move(previousExtra);for(size_t i=0;i<indices.size();++i)p.rules[indices[i]]=std::move(previous[i]);
             say(tr(L"Configuration was not saved — inspect Diagnostics."));return;
         }
-        say(tr(L"Rules moved to category."));refresh();
+        say(tr(detach?L"Rules removed from all categories.":L"Rules moved to category."));refresh();
         // The native refresh restores the selected rule IDs across row changes.
         const int row=displayedRow(indices.front());if(row>=0)ListView_EnsureVisible(list,row,FALSE);
     }
@@ -2538,6 +2563,8 @@ struct App {
             }
             if(!nativeSubmenu)AppendMenuW(m,MF_STRING|MF_GRAYED,10,tr(L"Move to category"));
             AppendMenuW(m,MF_STRING|(readOnly?MF_GRAYED:0),11,tr(L"Move to new category"));
+            const bool canDetach=std::any_of(indices.begin(),indices.end(),[&](size_t i){return profile().rules[i].contains("mwmCategory");});
+            AppendMenuW(m,MF_STRING|(readOnly||!canDetach?MF_GRAYED:0),13,tr(L"Remove from all categories"));
         }
         if(!indices.empty()||!selectedFolders.empty()){
             if(GetMenuItemCount(m)>0)AppendMenuW(m,MF_SEPARATOR,0,nullptr);
@@ -2567,6 +2594,7 @@ struct App {
             return;
         }
         if(cmd==11){moveRulesToCategory(ids,active,0,true);return;}
+        if(cmd==13){moveRulesToCategory(ids,active,0,false);return;}
         if(cmd>=firstDestination&&static_cast<size_t>(cmd-firstDestination)<cats.size()){moveRulesToCategory(ids,active,cats[cmd-firstDestination].id,false);return;}
         if(cmd==1)editRule(idx);else if(cmd==2)duplicateRule(idx);else if(cmd==3)deleteRules(std::move(indices));else if(cmd==5)beginRename(idx);else if(cmd==6)changeRuleIcon(idx);
         else if(cmd==7)addCategory();else if(cmd==8)renameCategory(cat);else if(cmd==9)deleteCategory(cat);
@@ -2593,15 +2621,16 @@ constexpr SettingsControl settingsControls[]={
     {101,L"BUTTON",L"Pause engine",WS_TABSTOP,12,128,196,24},
     {102,L"BUTTON",L"Execute active profile",WS_TABSTOP,212,128,196,24},
     {24,L"BUTTON",L"Instant placement",WS_TABSTOP|BS_AUTOCHECKBOX,12,156,396,24},
-    {SETTINGS_STARTUP,L"BUTTON",L"Start with Windows",WS_TABSTOP|BS_AUTOCHECKBOX,12,180,396,24},
-    {SETTINGS_ADMIN,L"BUTTON",L"Run with administrator rights",WS_TABSTOP|BS_AUTOCHECKBOX,12,208,396,24},
-    {224,L"STATIC",L"Applies the next time the app starts.",SS_CENTERIMAGE,34,232,374,20},
-    {226,L"STATIC",L"Compatibility exclusions (all profiles)",SS_CENTERIMAGE,12,260,396,20},
-    {SETTINGS_EXCLUSIONS,L"COMBOBOX",L"",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,12,284,224,144},
-    {SETTINGS_ADD_EXCLUSION,L"BUTTON",L"Add...",WS_TABSTOP|BS_PUSHBUTTON,240,284,82,24},
-    {SETTINGS_REMOVE_EXCLUSION,L"BUTTON",L"Remove",WS_TABSTOP|BS_PUSHBUTTON,326,284,82,24},
-    {23,L"BUTTON",L"View engine diagnostics…",WS_TABSTOP,12,332,196,24},
-    {IDCANCEL,L"BUTTON",L"Close",WS_TABSTOP,318,332,90,24},
+    {SETTINGS_TRAY_MENUS,L"BUTTON",L"Exclude tray icon menus from resizing",WS_TABSTOP|BS_AUTOCHECKBOX,12,180,396,24},
+    {SETTINGS_STARTUP,L"BUTTON",L"Start with Windows",WS_TABSTOP|BS_AUTOCHECKBOX,12,204,396,24},
+    {SETTINGS_ADMIN,L"BUTTON",L"Run with administrator rights",WS_TABSTOP|BS_AUTOCHECKBOX,12,232,396,24},
+    {224,L"STATIC",L"Applies the next time the app starts.",SS_CENTERIMAGE,34,256,374,20},
+    {226,L"STATIC",L"Compatibility exclusions (all profiles)",SS_CENTERIMAGE,12,284,396,20},
+    {SETTINGS_EXCLUSIONS,L"COMBOBOX",L"",WS_TABSTOP|WS_VSCROLL|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS,12,308,224,144},
+    {SETTINGS_ADD_EXCLUSION,L"BUTTON",L"Add...",WS_TABSTOP|BS_PUSHBUTTON,240,308,82,24},
+    {SETTINGS_REMOVE_EXCLUSION,L"BUTTON",L"Remove",WS_TABSTOP|BS_PUSHBUTTON,326,308,82,24},
+    {23,L"BUTTON",L"View engine diagnostics…",WS_TABSTOP,12,356,196,24},
+    {IDCANCEL,L"BUTTON",L"Close",WS_TABSTOP,318,356,90,24},
 };
 
 void App::localizeSettings(){
@@ -2685,7 +2714,7 @@ void App::layoutSettings(){
         // scrollable content (or to the window bottom when taller). Center
         // both controls in device pixels, including fractional DPI rounding.
         const int footerBottom=std::max(height,content)-settingsScroll;
-        const int footerTop=footerBottom-(content-px(320));
+        const int footerTop=footerBottom-(content-px(settingsContentHeight-48));
         const int controlHeight=px(item.height);
         const int y=footer?footerTop+(footerBottom-footerTop-controlHeight)/2:px(item.y)-settingsScroll;
         layout.add(GetDlgItem(settings,item.id),x(item.x),y,

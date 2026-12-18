@@ -1,4 +1,5 @@
 #include "../src/placement_shared.hpp"
+#include "../src/tray_menu_win.hpp"
 #include "../src/hook_runtime.hpp"
 #include "../src/win.hpp"
 #include <dwmapi.h>
@@ -133,8 +134,9 @@ struct Fixture {
   if(first)UnmapViewOfFile(first);if(firstMapping)CloseHandle(firstMapping);
   if(snap)UnmapViewOfFile(snap);if(mapping)CloseHandle(mapping);
  }
- void publish(bool firstOnly=false,bool delayed=false){
+ void publish(bool firstOnly=false,bool delayed=false,bool excludeTrayMenus=false){
   InterlockedIncrement(&snap->seq);
+  snap->excludeTrayMenus=excludeTrayMenus?1u:0u;
   snap->version=magic;snap->owner=GetCurrentProcessId()+1;snap->count=1;snap->uniform96=1;++snap->revision;
   auto& r=snap->rules[0];r={};r.mainMode=r.desktopTarget=r.matchState=-1;
   r.title.mode=1;wcscpy_s(r.title.value,targetTitle);r.cls.mode=1;wcscpy_s(r.cls.value,windowClass);
@@ -198,6 +200,22 @@ int wmain(int argc,wchar_t** argv){
    std::puts("PASS: pinned only the specified window, reapplied pin, and returned it to a numbered desktop.");return 0;
   }
   Fixture fixture(argv[1],argc==3&&wcscmp(argv[2],L"--global")==0);
+  // A submenu can open well away from the taskbar after the cursor moves.
+  for(bool protect:{true,false}){
+   fixture.publish(false,false,protect);
+   Window owner,submenu,regular;
+   create(owner,L"Menu owner");
+   require(SetPropW(owner.hwnd,mwm::trayMenu::marker,reinterpret_cast<HANDLE>(1))!=FALSE,"Cannot mark menu owner");
+   submenu.hwnd=CreateWindowExW(WS_EX_TOOLWINDOW,windowClass,targetTitle,WS_POPUP,
+       original.left,original.top,420,310,owner.hwnd,nullptr,wc.hInstance,&submenu);
+   require(submenu.hwnd!=nullptr,"Could not create submenu");
+   expectRect(submenu.hwnd,protect?original:target);
+   ShowWindow(submenu.hwnd,SW_SHOWNOACTIVATE);
+   expectRect(submenu.hwnd,protect?original:target);
+   create(regular,targetTitle);
+   expectRect(regular.hwnd,target);
+   mwm::trayMenu::clear(owner.hwnd);
+  }
   // Injected hooks must not contaminate the caller's Win32 error state.
   {
    const auto cbt=cbtExport(fixture.dll), message=messageExport(fixture.dll);

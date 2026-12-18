@@ -172,8 +172,8 @@ void publishPrePlacement(Engine& en) try {
  const auto excludedCount=static_cast<DWORD>(std::min<size_t>(compatibilityExclusions.size(),compatibility::capacity));
  for(DWORD i=0;i<excludedCount;++i)std::copy(compatibilityExclusions[i].begin(),compatibilityExclusions[i].end(),excluded[i]);
  // Saving UI state or timestamps must not invalidate an identical rule cache.
- const bool changed=snap->excludedCount!=excludedCount||std::memcmp(snap->excluded,excluded,sizeof excluded)!=0||firstProfile!=en.active||firstRuleIndices!=rowIndices||snap->uniform96!=dpiSafe||snap->count!=static_cast<DWORD>(rows.size())||std::memcmp(snap->rules,rows.data(),rows.size()*sizeof(Rule))!=0;
- if(changed){clearFirst();begin();++snap->revision;snap->excludedCount=excludedCount;std::memcpy(snap->excluded,excluded,sizeof excluded);snap->uniform96=dpiSafe;snap->count=static_cast<DWORD>(rows.size());std::copy(rows.begin(),rows.end(),snap->rules);setHeartbeat(snap,heartbeatClock());end();}else setHeartbeat(snap,heartbeatClock());
+ const bool changed=snap->excludeTrayMenus!=static_cast<DWORD>(excludeTrayMenus)||snap->excludedCount!=excludedCount||std::memcmp(snap->excluded,excluded,sizeof excluded)!=0||firstProfile!=en.active||firstRuleIndices!=rowIndices||snap->uniform96!=dpiSafe||snap->count!=static_cast<DWORD>(rows.size())||std::memcmp(snap->rules,rows.data(),rows.size()*sizeof(Rule))!=0;
+ if(changed){clearFirst();begin();++snap->revision;snap->excludeTrayMenus=excludeTrayMenus?1u:0u;snap->excludedCount=excludedCount;std::memcpy(snap->excluded,excluded,sizeof excluded);snap->uniform96=dpiSafe;snap->count=static_cast<DWORD>(rows.size());std::copy(rows.begin(),rows.end(),snap->rules);setHeartbeat(snap,heartbeatClock());end();}else setHeartbeat(snap,heartbeatClock());
  firstRuleIndices=std::move(rowIndices);firstProfile=en.active;
  if(firstTable&&(changed||firstTable->version!=magic||firstTable->revision!=snap->revision)){
   beginFirst();firstTable->ready=0;firstTable->version=magic;firstTable->owner=snap->owner;firstTable->revision=snap->revision;firstTable->count=snap->count;

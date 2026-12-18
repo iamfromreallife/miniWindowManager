@@ -18,6 +18,7 @@
 #include "core.hpp"
 #include "startup_policy.hpp"
 #include "compatibility_exclusions.hpp"
+#include "tray_menu.hpp"
 #include "recovery_policy.hpp"
 namespace mwm {
 // Use Windows' configured message font, at the actual monitor DPI.
@@ -55,9 +56,12 @@ std::string narrow(const std::wstring&);
 // Accessed only by the host UI/engine thread. The hook DLL uses its own
 // read-only, versioned snapshot rather than reading a configuration file.
 inline std::vector<std::wstring> compatibilityExclusions;
+inline bool excludeTrayMenus=true;
 inline bool executableEqual(std::wstring_view a,std::wstring_view b){return !a.empty()&&!b.empty()&&CompareStringOrdinal(a.data(),static_cast<int>(a.size()),b.data(),static_cast<int>(b.size()),TRUE)==CSTR_EQUAL;}
 inline bool unmanagedExecutable(std::wstring_view path){return startup::unmanagedExecutable(path)||compatibility::contains(compatibilityExclusions,path,executableEqual);}
-inline void loadCompatibilityExclusions(const Config& config){compatibilityExclusions=compatibility::parse(wide(get(config.options,compatibility::optionKey)),executableEqual);}
+inline void loadCompatibilityExclusions(const Config& config){
+ excludeTrayMenus=num(config.options,trayMenu::optionKey,1)!=0;
+ compatibilityExclusions=compatibility::parse(wide(get(config.options,compatibility::optionKey)),executableEqual);}
 
 std::filesystem::path configPath();
 std::vector<uint8_t> readFile(const std::filesystem::path&);

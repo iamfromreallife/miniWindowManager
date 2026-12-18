@@ -1,4 +1,5 @@
 #include "../src/core.hpp"
+#include "../src/tray_menu.hpp"
 #include "../src/startup_policy.hpp"
 #include "../src/compatibility_exclusions.hpp"
 #include "../src/icon_cache_names.hpp"
@@ -43,6 +44,34 @@ static_assert(!unmanagedExecutable(L"ffprobe.exe"));
  assert(contains(names,L"Other.exe",asciiEqual));
  for(unsigned i=0;names.size()<capacity;++i)assert(add(names,L"test"+std::to_wstring(i)+L".exe",asciiEqual));
  assert(!add(names,L"overflow.exe",asciiEqual));
+}
+
+{
+ using namespace mwm::trayMenu;
+ static_assert(overflow(L"NotifyIconOverflowWindow")&&overflow(L"TopLevelWindowForOverflowXamlIsland"));
+ static_assert(!overflow(L"Shell_TrayWnd"));
+ static_assert(candidate(L"CustomPopup",true,false,false,false));
+ static_assert(candidate(L"CustomFlyout",false,false,false,true));
+ static_assert(!candidate(L"Chrome_WidgetWin_1",true,true,false,true));
+ static_assert(!candidate(L"MainWindow",true,false,true,true));
+ static_assert(!candidate(L"#32770",true,false,false,true));
+ static_assert(!candidate(L"RegularWindow",false,false,false,false));
+ constexpr Box tray{-320,1040,0,1080},menu{-270,700,-20,1030};
+ static_assert(contains(tray,-50,1050)&&!contains(tray,0,1050));
+ static_assert(anchored(menu,tray,24,true,false));
+ static_assert(!anchored(menu,tray,24,false,false));
+ static_assert(!anchored({100,700,400,1030},tray,24,true,false));
+ static_assert(anchored({},tray,24,false,true)); // before initial positioning
+ static_assert(!anchored({},tray,24,true,false));
+ static_assert(!anchored(menu,{},24,true,true));
+ Config c;c.profiles.resize(2);
+ assert(num(c.options,optionKey,1)==1);
+ for(auto flag:{"0","1"}){
+  c.options[optionKey]=flag;
+  auto reloaded=decode(encode(c));
+  assert(reloaded.options.at(optionKey)==flag);
+  for(auto& profile:reloaded.profiles)assert(!profile.options.contains(optionKey));
+ }
 }
 
 // Exclude native notification-area/context menus without excluding dialogs

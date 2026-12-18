@@ -112,6 +112,32 @@ inline bool moveMembers(Profile& p,const std::vector<size_t>& order,const std::v
     p.extra[key(destination,"collapsed")]="0";
     saveSlots(p,nodes);return true;
 }
+// Detach only the selected rules. Keep the global priority and the existing
+// relative order of folders/root rules, even in a sorted view.
+inline bool removeMembers(Profile& p,const std::vector<size_t>& order,const std::vector<size_t>& selected){
+    const auto cats=read(p);
+    const auto oldRoots=roots(p,cats,order);
+    bool changed=false;
+    for(auto i:selected)if(i<p.rules.size())changed|=p.rules[i].erase("mwmCategory")!=0;
+    if(!changed)return false;
+    std::vector<Node> nodes;nodes.reserve(oldRoots.size()+selected.size());
+    auto next=order.begin();
+    for(auto node:oldRoots){
+        if(!node.folder()){
+            while(next!=order.end()&&*next!=node.rule){
+                if(*next<p.rules.size()&&!membership(p,cats,*next))nodes.push_back({*next,0});
+                ++next;
+            }
+            if(next!=order.end())++next;
+        }
+        nodes.push_back(node);
+    }
+    while(next!=order.end()){
+        if(*next<p.rules.size()&&!membership(p,cats,*next))nodes.push_back({*next,0});
+        ++next;
+    }
+    saveSlots(p,nodes);return true;
+}
 inline bool moveRoot(std::vector<Node>& nodes,Node source,Node target,bool after){auto from=std::find(nodes.begin(),nodes.end(),source);if(from==nodes.end()||source==target)return false;nodes.erase(from);auto to=std::find(nodes.begin(),nodes.end(),target);if(to!=nodes.end()&&after)++to;nodes.insert(to,source);return true;}
 inline void moveRule(std::vector<size_t>& order,size_t source,size_t boundary){auto from=std::find(order.begin(),order.end(),source);if(from==order.end())return;size_t old=static_cast<size_t>(from-order.begin());boundary=std::min(boundary,order.size());order.erase(from);if(old<boundary)--boundary;order.insert(order.begin()+static_cast<std::ptrdiff_t>(boundary),source);}
 // Permutation used by the existing eased drag painter. The source span is

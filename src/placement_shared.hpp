@@ -6,9 +6,9 @@
 #include <cstddef>
 #include "compatibility_exclusions.hpp"
 namespace mwm::pre {
-inline constexpr wchar_t mappingName[]=L"Local\\miniWindowManager.PrePlacement.v26";
-inline constexpr wchar_t traceName[]=L"Local\\miniWindowManager.PrePlacementTrace.v26";
-inline constexpr wchar_t firstName[]=L"Local\\miniWindowManager.FirstOwnership.v26";
+inline constexpr wchar_t mappingName[]=L"Local\\miniWindowManager.PrePlacement.v27";
+inline constexpr wchar_t traceName[]=L"Local\\miniWindowManager.PrePlacementTrace.v27";
+inline constexpr wchar_t firstName[]=L"Local\\miniWindowManager.FirstOwnership.v27";
 inline constexpr DWORD magic=0x4D575041;
 inline constexpr unsigned capacity=256, chars=512, desktopCapacity=254;
 struct Predicate { int mode; int negate; wchar_t value[chars]; };
@@ -23,7 +23,7 @@ struct alignas(8) Snapshot {
  alignas(8) volatile LONG64 updated;
  Rule rules[capacity];
  GUID desktopIds[desktopCapacity];
- DWORD excludedCount;
+ DWORD excludedCount,excludeTrayMenus;
  wchar_t excluded[compatibility::capacity][compatibility::nameChars];
 };
 // Shared across the host and the x64 injected image. Unlike the UI clock,
