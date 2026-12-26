@@ -11,9 +11,8 @@ int main(){
  static_assert(!secondaryWindow(true,true,false,true,false));
  static_assert(secondaryWindow(false,false,true,false,false));
  static_assert(secondaryWindow(false,false,false,true,true));
- assert(num(Fields{},"ignnonmain")==0);
- assert(num(newRuleFields({}),"ignnonmain")==1);
- assert(num(newRuleFields({{"default.ignnonmain","0"}}),"ignnonmain")==0);
+ assert(!newRuleFields({}).contains("ignnonmain"));
+ assert(!newRuleFields({{"default.ignnonmain","1"}}).contains("ignnonmain"));
  const auto a=screen("A",1920,1080),a4=screen("A",3840,2160),b=screen("B",2560,1440,1920);
  const displays::Layout original{a,b}, changed{a4,b};
  std::vector<Profile> profiles{profile("A",1920,1080),profile("A",3840,2160,true),profile("B",2560,1440)};
@@ -37,6 +36,12 @@ int main(){
  assert(resolution::choose(profiles,0,t.candidate,t.settled)==2);
  resolution::Tracker boot;assert(!boot.prime({}));assert(boot.prime(original));assert(!boot.pending);assert(!boot.prime(changed));
  boot.observe({a4},100);boot.wake(100000);assert(!boot.ready(101800,true));assert(boot.ready(130000,true));
+ // Coordinated profile switch prediction and exact settle remaining calculation.
+ resolution::Tracker coord;coord.prime(original);
+ coord.observe(changed,5000);
+ assert(coord.wouldSwitch(profiles,0)&&!coord.wouldSwitch(profiles,1));
+ assert(coord.remainingMs(5800,true)==1000&&coord.remainingMs(6800,true)==0);
+ coord.finish();
  Config c;c.profiles=profiles;const auto decoded=decode(encode(c));assert(resolution::configured(decoded.profiles[1].options));
  assert(get(decoded.profiles[1].options,"trigger.resolutionDisplay")=="A");
 }

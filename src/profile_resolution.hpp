@@ -33,8 +33,21 @@ struct Tracker {
  void observe(const displays::Layout& layout,uint64_t now){
   if(layout!=candidate){candidate=layout;signal(now);}
  }
- bool ready(uint64_t now,bool waitAll) const {
-  return pending&&!candidate.empty()&&now-changedAt>=settleMs&&(!waitAll||!initialized||displays::includes(candidate,settled)||now-startedAt>=displays::timeoutMs);
+ bool ready(uint64_t now,bool waitAll,uint64_t maxWait=displays::timeoutMs) const {
+  return pending&&!candidate.empty()&&now-changedAt>=settleMs&&(!waitAll||!initialized||displays::includes(candidate,settled)||now-startedAt>=maxWait);
+ }
+ bool wouldSwitch(const std::vector<Profile>& profiles,size_t active) const {
+  if(!pending||!initialized||candidate.empty())return false;
+  const auto target=choose(profiles,active,candidate,settled);
+  return target<profiles.size()&&target!=active;
+ }
+ uint64_t remainingMs(uint64_t now,bool waitAll,uint64_t maxWait=displays::timeoutMs) const noexcept {
+  if(!pending||candidate.empty())return 250;
+  if(ready(now,waitAll,maxWait))return 0;
+  const uint64_t quietLeft=now-changedAt>=settleMs?0:settleMs-(now-changedAt);
+  if(!waitAll||!initialized||displays::includes(candidate,settled))return quietLeft;
+  const uint64_t timeoutLeft=now-startedAt>=maxWait?0:maxWait-(now-startedAt);
+  return std::max(quietLeft,std::min<uint64_t>(timeoutLeft,250));
  }
  void finish(){settled=candidate;initialized=true;pending=false;}
 };

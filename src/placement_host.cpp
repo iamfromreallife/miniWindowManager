@@ -90,10 +90,6 @@ bool disable(){
  if(messagesRemoved&&cbtRemoved){if(dll){FreeLibrary(dll);dll=nullptr;}shadowDir.clear();attempted=false;releasePending=false;return true;}
  attempted=true;releasePending=true;return false;
 }
-using GetDpiForMonitorFn=HRESULT(WINAPI*)(HMONITOR,int,UINT*,UINT*);
-struct DpiProbe { GetDpiForMonitorFn fn; bool all96; };
-BOOL CALLBACK probeMonitor(HMONITOR m,HDC,LPRECT,LPARAM p){auto& a=*reinterpret_cast<DpiProbe*>(p);UINT x=0,y=0;if(FAILED(a.fn(m,0,&x,&y))||x!=96||y!=96){a.all96=false;return FALSE;}return TRUE;}
-bool uniform96(){if(GetDpiForSystem()!=96)return false;HMODULE sh=LoadLibraryExW(L"shcore.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);if(!sh)return false;auto fn=reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(sh,"GetDpiForMonitor"));DpiProbe probe{fn,true};bool ok=fn&&EnumDisplayMonitors(nullptr,nullptr,probeMonitor,reinterpret_cast<LPARAM>(&probe))&&probe.all96;FreeLibrary(sh);return ok;}
 void predicate(Predicate& p,const Fields& f,const char* key,bool imported,int& pendingConditions){
  p.mode=num(f,std::string("cmp")+key);p.negate=num(f,std::string("not")+key);if(!p.mode)return;auto s=wide(get(f,key));
  if(imported&&std::string(key)=="program"&&s.empty())p.mode=0;
@@ -113,8 +109,17 @@ void publishExplorerSavedPosition(const std::vector<Rule>& rows){
   // The stored rectangle is shared by all Explorer folders. Only a fixed
   // rule for every Explorer window has a single unambiguous destination.
   if(rule.pendingConditions||rule.title.mode||rule.cls.mode!=1||rule.cls.negate||rule.firstLimit||
-     rule.mainMode>=0||rule.matchState>=0||!rule.move||!rule.size)break;
-  RECT target{rule.x,rule.y,rule.x+rule.w,rule.y+rule.h};
+     rule.matchState>=0||!rule.move||rule.moveMode!=0||!rule.size)break;
+  int tx=rule.x,ty=rule.y;
+  if(rule.hasDisplay){
+   const int dw=std::max(0,int(rule.displayBounds.right-rule.displayBounds.left)-1);
+   const int dh=std::max(0,int(rule.displayBounds.bottom-rule.displayBounds.top)-1);
+   tx=int(rule.displayBounds.left)+std::clamp(tx,0,dw);
+   ty=int(rule.displayBounds.top)+std::clamp(ty,0,dh);
+   tx=std::clamp(tx,int(rule.displayBounds.left),std::max(int(rule.displayBounds.left),int(rule.displayBounds.right)-rule.w));
+   ty=std::clamp(ty,int(rule.displayBounds.top),std::max(int(rule.displayBounds.top),int(rule.displayBounds.bottom)-rule.h));
+  }
+  RECT target{tx,ty,tx+rule.w,ty+rule.h};
   MONITORINFO monitor{sizeof monitor};
   if(!GetMonitorInfoW(MonitorFromRect(&target,MONITOR_DEFAULTTONEAREST),&monitor))break;
   const auto& work=monitor.rcWork;
@@ -130,33 +135,46 @@ void publishExplorerSavedPosition(const std::vector<Rule>& rows){
 }
 }
 void publishPrePlacement(Engine& en) try {
+ // The host uses this order and compiled cache even when instant placement is disabled.
+ if(en.config){en.matchOrder=matching::priorityOrder(en.profile().rules);en.compileActiveRules();}
  if(en.displayHold){stopSavedPositions();explorerSavedPosition.stop();stopHeartbeat();clearFirst();if(snap&&snap->count){begin();snap->count=0;++snap->revision;setHeartbeat(snap,0);end();}return;}
  if(!en.host||!en.config||en.readOnly||!en.enabled||!num(en.config->options,"prePlacement",1)||!num(en.profile().options,"bGenEnabled",1)){disable();return;}
  if(releasePending&&!disable()){en.note(L"Placement hook cleanup pending; using WinEvent fallback");return;}
  if(!snap){mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Snapshot),mappingName);if(!mapping)return; if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(mapping);mapping=nullptr;return;}snap=static_cast<Snapshot*>(MapViewOfFile(mapping,FILE_MAP_WRITE,0,0,sizeof(Snapshot)));if(!snap){CloseHandle(mapping);mapping=nullptr;return;}snap->version=magic;snap->owner=GetCurrentProcessId();}
  if(!firstTable){firstMapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(FirstTable),firstName);if(firstMapping){if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(firstMapping);firstMapping=nullptr;}else{firstTable=static_cast<FirstTable*>(MapViewOfFile(firstMapping,FILE_MAP_WRITE,0,0,sizeof(FirstTable)));if(!firstTable){CloseHandle(firstMapping);firstMapping=nullptr;}}}}
  std::vector<size_t> rowIndices;rowIndices.reserve(std::min<size_t>(capacity,en.profile().rules.size()));
- std::vector<Rule> rows;rows.reserve(std::min<size_t>(capacity,en.profile().rules.size()));const DWORD dpiSafe=uniform96()?1:0;unsigned eligibleCount=0;
- for(const auto& f:en.profile().rules){if(!canRunRule(f)||get(f,"item","00")!="00"||(get(f,"mwmDeskImport")=="1"&&(!deskRuleHasSelector(f)||!deskRuleHasPlacement(f))))continue;if(rows.size()>=capacity)break;Rule r{};bool imported=get(f,"mwmImported")=="1";
+ std::vector<Rule> rows;rows.reserve(std::min<size_t>(capacity,en.profile().rules.size()));const DWORD dpiSafe=displaysUniform96()?1:0;unsigned eligibleCount=0;
+ for(const auto& ranked:en.matchOrder){const auto& f=en.profile().rules[ranked.index];if(!canRunRule(f)||get(f,"item","00")!="00"||(get(f,"mwmDeskImport")=="1"&&(!deskRuleHasSelector(f)||!deskRuleHasPlacement(f))))continue;if(rows.size()>=capacity)break;Rule r{};bool imported=get(f,"mwmImported")=="1";
   predicate(r.title,f,"caption",imported,r.pendingConditions);predicate(r.cls,f,"wndclss",imported,r.pendingConditions);predicate(r.program,f,"program",imported,r.pendingConditions);
   r.desktopTarget=num(f,"desktopto")&&num(f,"desktoptomode")<=1?desktopIndex(get(f,"desktop")):-1;
   // Publish only early-safe actions. The full rule remains in the host for
   // visible-window processing, including its original size and window state.
   const bool deferSize=startup::deferNativeStartupSize({},num(f,"mwmDeferStartupSize")!=0);
   r.maximize=!deferSize&&num(f,"stateto")&&num(f,"state",-1)==2&&(!imported||!num(f,"statetomode"));
-  r.mainMode=num(f,"ignnonmain")?0:-1;
+  r.priority=ranked.fields.rank();
   if(num(f,"imatchvdesk"))r.pendingConditions|=DesktopData;
   if(num(f,"tdelay"))r.pendingConditions|=DelayData;
-  // Explicit monitor placement is resolved against live physical identities by the host.
-  if(explicitDisplay(f))r.pendingConditions|=PlacementData;
+  const int moveMode=num(f,"movetomode");
+  const bool supportedMoveMode=moveMode==0||(!imported&&(moveMode==1||moveMode==2||moveMode==4));
+  // Resolve explicit monitor bounds immediately when online so monitor-bound
+  // rules get zero-flicker pre-creation placement; defer only when offline.
+  if(explicitDisplay(f)){
+   if(const auto disp=selectedDisplay(f)){
+    r.hasDisplay=1;
+    r.displayBounds={disp->x,disp->y,disp->right,disp->bottom};
+    r.displayWork={disp->workX,disp->workY,disp->workRight,disp->workBottom};
+   }else r.pendingConditions|=PlacementData;
+  }
   if(num(f,"moveto")&&num(f,"offmode"))r.pendingConditions|=PlacementData;
   r.matchState=num(f,"matchstate")?num(f,"matchstatemode"):-1;
   if(num(f,"ignifex"))r.firstLimit=std::max(1,num(f,"ignifexnum",1));
   if(!r.title.mode&&!r.cls.mode&&!r.program.mode)r.pendingConditions|=PredicateData;
-  if((num(f,"moveto")&&num(f,"movetomode")>1)||(num(f,"sizeto")&&num(f,"sizetomode")>1))r.pendingConditions|=PlacementData;
-  r.move=num(f,"moveto")&&(num(f,"movetomode")==0||(!imported&&num(f,"movetomode")==1));r.size=!deferSize&&num(f,"sizeto")&&(num(f,"sizetomode")==0||(!imported&&num(f,"sizetomode")==1));
+  if((num(f,"moveto")&&!supportedMoveMode)||(num(f,"sizeto")&&(num(f,"sizetomode")>1||(imported&&num(f,"sizetomode")!=0))))r.pendingConditions|=PlacementData;
+  r.moveMode=moveMode;
+  r.move=num(f,"moveto")&&supportedMoveMode;
+  r.size=!deferSize&&num(f,"sizeto")&&(num(f,"sizetomode")==0||(!imported&&num(f,"sizetomode")==1));
   r.keepOnScreen=num(f,"moveto")&&num(f,"keeponscreen");
-  r.x=num(f,"x",INT_MAX);r.y=num(f,"y",INT_MAX);r.w=num(f,"w",INT_MAX);r.h=num(f,"h",INT_MAX);
+  r.x=num(f,"x",r.moveMode==2?0:INT_MAX);r.y=num(f,"y",r.moveMode==2?0:INT_MAX);r.w=num(f,"w",INT_MAX);r.h=num(f,"h",INT_MAX);
   if((r.move&&(r.x< -100000||r.x>100000||r.y< -100000||r.y>100000))||(r.size&&(r.w<64||r.w>32768||r.h<40||r.h>32768)))r.pendingConditions|=PlacementData;
   if(r.move||r.size||r.desktopTarget>=0||r.maximize)++eligibleCount;
   rowIndices.push_back(static_cast<size_t>(&f-en.profile().rules.data()));rows.push_back(r);
@@ -199,13 +217,23 @@ startup::FirstAdmission tryFirstOwnership(const Engine& en,size_t nativeIndex,HW
 }
 void syncFirstOwnership(const Engine& en,bool complete){
  if(!firstTable||(!complete&&!firstTable->ready)||!snap||!snap->count||!en.enabled||en.readOnly||firstProfile!=en.active||firstTable->revision!=snap->revision||firstRuleIndices.size()!=snap->count)return;
- // The published native rule indices are strictly increasing. Resolve only
- // tracked owners, without allocating a dense table for the entire profile.
+ // The snapshot is ranked. Its row numbers are independent of profile indices.
  const auto ruleCount=en.profile().rules.size();
- bool any=false;for(unsigned i=0;i<snap->count;++i)if(snap->rules[i].firstLimit&&firstRuleIndices[i]<ruleCount){any=true;break;}
+ std::vector<unsigned> nativeToRow(ruleCount,capacity);
+ bool any=false;
+ for(unsigned i=0;i<snap->count;++i){
+  if(snap->rules[i].firstLimit&&firstRuleIndices[i]<ruleCount){
+   nativeToRow[firstRuleIndices[i]]=i;
+   any=true;
+  }
+ }
  if(!any)return;
  std::vector<FirstOwners> owners(snap->count);
- for(const auto& [h,t]:en.track){if(t.rule>=ruleCount)continue;const auto found=std::lower_bound(firstRuleIndices.begin(),firstRuleIndices.end(),t.rule);if(found==firstRuleIndices.end()||*found!=t.rule)continue;const auto i=static_cast<unsigned>(found-firstRuleIndices.begin());if(!snap->rules[i].firstLimit||!IsWindowVisible(h))continue;DWORD pid=0;if(!GetWindowThreadProcessId(h,&pid)||pid!=t.pid)continue;
+ for(const auto& [h,t]:en.track){
+  if(t.rule>=ruleCount)continue;
+  const unsigned i=nativeToRow[t.rule];
+  if(i>=snap->count||!IsWindowVisible(h))continue;
+  DWORD pid=0;if(!GetWindowThreadProcessId(h,&pid)||pid!=t.pid)continue;
   auto& row=owners[i];if(row.count>=firstCapacity){row.overflow=1;continue;}row.windows[row.count++]={windowKey(h),pid};
  }
  // Stabilize the row order to avoid publishing identical assignments again.

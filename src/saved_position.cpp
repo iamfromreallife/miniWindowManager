@@ -1,4 +1,5 @@
 #include "saved_position_watch.hpp"
+#include "display_targets.hpp"
 #include <climits>
 #include <algorithm>
 #include <memory>
@@ -35,6 +36,17 @@ std::wstring executableName(const std::wstring& program){return std::filesystem:
 
 std::wstring displayLayout(){
     std::wstring result=std::to_wstring(GetDpiForSystem());
+    // Prefer physical CCD monitor identities over volatile \\.\DISPLAYn names
+    // so learned registry positions remain valid after monitor renumbering.
+    const auto physical=currentDisplayLayout();
+    if(!physical.empty()){
+        for(const auto& s:physical){
+            result+=L"|"+wide(s.id);
+            for(auto n:{s.x,s.y,s.right,s.bottom,s.workX,s.workY,s.workRight,s.workBottom})
+                result+=L","+std::to_wstring(n);
+        }
+        return result;
+    }
     struct Context {std::wstring* result;bool ok=true;} context{&result};
     const auto visit=[](HMONITOR monitor,HDC,LPRECT,LPARAM data)->BOOL{
         auto& ctx=*reinterpret_cast<Context*>(data);
@@ -71,7 +83,7 @@ bool qualifies(const Engine& engine,size_t index,std::wstring& program,RECT& tar
     if(!get(r,"mwmDisplay").empty()||!canRunRule(r)||get(r,"item","00")!="00"||!ruleCreatedAt(r)||num(r,"cmpprogram")!=1||num(r,"notprogram")||
        num(r,"cmpcaption")||num(r,"cmpwndclss")||
        !num(r,"moveto")||!num(r,"sizeto")||num(r,"movetomode")||num(r,"sizetomode")||(num(r,"stateto")&&num(r,"state")))return false;
-    for(auto key:{"ignifex","ignnonmain","matchstate","imatchvdesk","tdelay","offmode","keeponscreen","mwmDeferStartupSize"})
+    for(auto key:{"ignifex","matchstate","imatchvdesk","tdelay","offmode","keeponscreen","mwmDeferStartupSize"})
         if(num(r,key))return false;
     const auto literalProgram=singleMatchLiteral(wide(get(r,"program")));
     if(!literalProgram)return false;

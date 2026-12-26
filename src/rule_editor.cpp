@@ -176,6 +176,7 @@ struct Control {
 struct Dialog {
  HWND h{},message{},dragButton{};
  Fields f;
+ size_t editingIndex=SIZE_MAX;
  std::vector<categories::Category> categoryChoices;
  bool saved{},creating{},editingDefaults{},positioned{},layingOut{},rebuilding{},closing{};
  SIZE minimum{};
@@ -592,8 +593,11 @@ struct Dialog {
    f["caption"]=escapeMatchLiteral(narrow(window.title));f["wndclss"]=escapeMatchLiteral(narrow(window.cls));f["program"]=escapeMatchLiteral(narrow(window.path));
    f["cmpwndclss"]=window.cls.empty()?"0":"1";f["cmpprogram"]=window.path.empty()?"0":"1";
    f["notwndclss"]="0";f["notprogram"]="0";
+   if(creating||window.role!=matching::Role::Main){
+    f["cmpcaption"]=window.title.empty()?"0":"1";f["notcaption"]="0";
+   }
    if(creating&&get(f,"name")==narrow(tr(L"New rule"))){
-    f["name"]=narrow(window.title.empty()?window.cls:window.title);f["cmpcaption"]="0";
+    f["name"]=narrow(window.title.empty()?window.cls:window.title);
    }
   }
   const auto geometry=capture(window);
@@ -634,6 +638,12 @@ struct Dialog {
   // Retain the same keyboard activation fallback as the upper crosshair.
   actions[GetDlgCtrlID(child)]=[this,key]{pick([this,key](WindowInfo window){captureField(key,window);});};
  }
+ void testRule(const WindowInfo& window){
+  sync();
+  const auto explanation=explainMatch(f,window,editingIndex);
+  status(tr(L"Ready"));
+  themedMessage(h,explanation.c_str(),tr(L"Test rule"),MB_ICONINFORMATION);
+ }
  void matchFields(){
   constexpr int mode=122,notColumn=252,value=316,pickColumn=532;
   section(tr(L"Rule"),52);
@@ -660,8 +670,20 @@ struct Dialog {
   constexpr int criteria=value, criteriaWidth=552-value-7;
   int y=135+3*32+5+rowHeight;
   section(tr(L"Advanced matching"),y);y+=23;
-  check("ignnonmain",tr(L"Automatically exclude secondary windows"),margin,y,editorRight-margin);
-  y+=32;
+  if(!editingDefaults){
+   auto test=add(L"BUTTON",tr(L"Test rule"),margin,y,132,rowHeight,BS_PUSHBUTTON|WS_TABSTOP);
+   if(test){
+    themeTargetLabel(test);
+    auto startTest=[this]{pick([this](WindowInfo window){testRule(window);});};
+    attachWindowTargetDrag(test,[this](const WindowInfo& window){testRule(window);},[this](bool active){
+     if(active&&picking)stopPick();
+     status(tr(active?L"Drag onto a window and release. Esc cancels.":L"Window selection cancelled."));
+    },startTest);
+    actions[GetDlgCtrlID(test)]=startTest;
+   }
+   label(tr(L"Drag onto a window to check the match without applying actions."),154,y,editorRight-154);
+   y+=32;
+  }
   check("titlex",tr(L"Handle if title changed within (ms)"),margin,y,criteria-margin-7,1);
   edit("titlextime",criteria,y,80,"2000");
   y+=32;
@@ -808,7 +830,6 @@ struct Dialog {
     themedMessage(h,(tr(L"Invalid numeric value: ")+wide(key)).c_str(),tr(L"Rule"),MB_ICONWARNING);return false;
    }
   }
-  f.erase("ignnonmainmode");
   if(editingDefaults)return true;
   if(!num(f,"cmpcaption")&&!num(f,"cmpwndclss")&&!num(f,"cmpprogram")){
    themedMessage(h,tr(L"Choose at least one match condition before enabling the rule."),tr(L"Rule"),MB_ICONWARNING);
@@ -901,6 +922,7 @@ LRESULT CALLBACK ruleProc(HWND h,UINT message,WPARAM w,LPARAM l){
   case WM_EXITSIZEMOVE:
    dialog->layout(nullptr,false);dialog->rememberPlacement();return 0;
   case WM_DISPLAYCHANGE:
+   invalidateDisplayCache();
    dialog->layout();
    return 0;
   case WM_SETTINGCHANGE:
@@ -991,7 +1013,7 @@ bool cancelWindowTargetDrag(HWND button){
     return true;
 }
 
-bool editRuleDialog(HWND owner,Fields& fields,RuleEditorMode mode,const Profile& profile){
+bool editRuleDialog(HWND owner,Fields& fields,RuleEditorMode mode,const Profile& profile,size_t editingIndex){
  static const bool registered=[]{
   WNDCLASSW cls{};
   cls.lpfnWndProc=ruleProc;cls.hInstance=GetModuleHandleW(nullptr);
@@ -999,7 +1021,7 @@ bool editRuleDialog(HWND owner,Fields& fields,RuleEditorMode mode,const Profile&
   return RegisterClassW(&cls)!=0||GetLastError()==ERROR_CLASS_ALREADY_EXISTS;
  }();
  if(!registered)return false;
- Dialog dialog(fields,mode,profile);
+ Dialog dialog(fields,mode,profile);dialog.editingIndex=editingIndex;
  const bool ownerWasEnabled=IsWindowEnabled(owner)!=FALSE;
  const HWND ownerFocus=GetFocus();
  const wchar_t* title=dialog.editingDefaults?tr(L"Defaults for new rules"):dialog.creating?tr(L"New rule"):tr(L"Edit rule");

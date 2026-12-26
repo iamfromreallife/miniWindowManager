@@ -45,6 +45,16 @@ int main(){
  assert(passes.due(18000)&&passes.active());assert(!passes.due(24999)&&passes.due(25000)&&!passes.active());
  assert(passes.learningSuspended(25000)&&!passes.learningSuspended(26500));
  passes.start(30000);assert(passes.due(46000)&&!passes.due(46000));assert(passes.learningSuspended(46000)&&!passes.learningSuspended(47500));passes.start(50000);passes.cancel();assert(!passes.due(66000)&&!passes.learningSuspended(50000));
+ // Follow-up mode skips the redundant 0 ms pass after an initial full execute(),
+ // and two consecutive clean passes terminate early instead of waiting 15 s.
+ passes.startFollowUp(60000);
+ assert(!passes.due(60000)&&passes.nextDueMs(60200)==400);
+ assert(passes.due(60600)&&passes.active());
+ passes.recordConvergence(true);assert(passes.active());
+ assert(passes.due(61800)&&passes.active());
+ passes.recordConvergence(false);assert(passes.active());
+ assert(passes.due(64000)&&passes.active());
+ passes.recordConvergence(false);assert(!passes.active()&&!passes.learningSuspended(64000));
  // A rapid startup crash and a second crash in a recovered instance must
  // never create an endless respawn loop; explicit Exit/shutdown win races.
  assert(!recovery::shouldRestart(false,false,false,29999));

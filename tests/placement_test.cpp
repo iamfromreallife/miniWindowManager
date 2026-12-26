@@ -138,7 +138,7 @@ struct Fixture {
   InterlockedIncrement(&snap->seq);
   snap->excludeTrayMenus=excludeTrayMenus?1u:0u;
   snap->version=magic;snap->owner=GetCurrentProcessId()+1;snap->count=1;snap->uniform96=1;++snap->revision;
-  auto& r=snap->rules[0];r={};r.mainMode=r.desktopTarget=r.matchState=-1;
+  auto& r=snap->rules[0];r={};r.desktopTarget=r.matchState=-1;
   r.title.mode=1;wcscpy_s(r.title.value,targetTitle);r.cls.mode=1;wcscpy_s(r.cls.value,windowClass);
   r.move=r.size=1;r.x=target.left;r.y=target.top;r.w=target.right-target.left;r.h=target.bottom-target.top;
   r.firstLimit=firstOnly?1:0;r.pendingConditions=delayed?DelayData:0;
@@ -215,6 +215,21 @@ int wmain(int argc,wchar_t** argv){
    create(regular,targetTitle);
    expectRect(regular.hwnd,target);
    mwm::trayMenu::clear(owner.hwnd);
+  }
+  // The target has the same window class as its owner. A general rule
+  // must leave it alone, while a positive title may select it explicitly.
+  for(bool specific:{false,true}){
+   fixture.publish();
+   Window owner,owned;
+   create(owner,L"Parent");
+   InterlockedIncrement(&fixture.snap->seq);
+   auto& row=fixture.snap->rules[0];
+   if(!specific)row.title.mode=0;
+   MemoryBarrier();InterlockedIncrement(&fixture.snap->seq);
+   owned.hwnd=CreateWindowExW(0,windowClass,targetTitle,WS_POPUP|WS_CAPTION,
+       original.left,original.top,420,310,owner.hwnd,nullptr,wc.hInstance,&owned);
+   require(owned.hwnd!=nullptr,"Could not create an owned dialog");
+   expectRect(owned.hwnd,specific?target:original);
   }
   // Injected hooks must not contaminate the caller's Win32 error state.
   {
@@ -492,7 +507,34 @@ int wmain(int argc,wchar_t** argv){
    }
    SetWindowTextW(w.hwnd,targetTitle);expectRect(w.hwnd,target);require(!w.cloaked,"Late browser title concealed the window");
   }
-  std::puts("PASS: native first show, creation geometry, application overrides, late/unknown captions, WS_VISIBLE creation, pending first ownership, unmatched/delayed rules, user drag, snapshot invalidation, late browser titles; no startup cloak.");
+  // Explicit-display and centered rules resolve natively in the pre-creation hook.
+  fixture.publish();{
+   InterlockedIncrement(&fixture.snap->seq);
+   auto& r=fixture.snap->rules[0];
+   r.hasDisplay=1;
+   r.displayBounds={1000,200,2920,1280};
+   r.displayWork={1000,200,2920,1240};
+   r.move=1;r.moveMode=0;r.size=1;
+   r.x=150;r.y=80;r.w=640;r.h=480;
+   MemoryBarrier();InterlockedIncrement(&fixture.snap->seq);
+   const RECT expectedBound{1150,280,1790,760};
+   Window bound;bound.overrideProposal=true;create(bound,targetTitle);
+   expectRect(bound.hwnd,expectedBound);
+   ShowWindow(bound.hwnd,SW_SHOWNOACTIVATE);
+   expectRect(bound.hwnd,expectedBound);
+   for(const auto& rect:bound.visibleRects)require(EqualRect(&rect,&expectedBound)!=FALSE,"Explicit-display rule committed wrong visible frame");
+   // Center on explicit display work area (moveMode == 2) with offset.
+   InterlockedIncrement(&fixture.snap->seq);
+   auto& c=fixture.snap->rules[0];
+   c.moveMode=2;c.x=10;c.y=-20;c.w=600;c.h=400;
+   MemoryBarrier();InterlockedIncrement(&fixture.snap->seq);
+   const RECT expectedCentered{1000+(1920-600)/2+10,200+(1040-400)/2-20,1000+(1920-600)/2+10+600,200+(1040-400)/2-20+400};
+   Window centered;centered.overrideProposal=true;create(centered,targetTitle);
+   expectRect(centered.hwnd,expectedCentered);
+   ShowWindow(centered.hwnd,SW_SHOWNOACTIVATE);
+   expectRect(centered.hwnd,expectedCentered);
+  }
+  std::puts("PASS: native first show, creation geometry, explicit-display/centered pre-placement, application overrides, late/unknown captions, WS_VISIBLE creation, pending first ownership, unmatched/delayed rules, user drag, snapshot invalidation, late browser titles; no startup cloak.");
   return 0;
  }catch(const std::exception& e){std::fprintf(stderr,"FAIL: %s\n",e.what());return 1;}
 }

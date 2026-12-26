@@ -16,6 +16,7 @@
 #include <set>
 #include <deque>
 #include "core.hpp"
+#include "rule_priority.hpp"
 #include "startup_policy.hpp"
 #include "compatibility_exclusions.hpp"
 #include "tray_menu.hpp"
@@ -66,7 +67,7 @@ inline void loadCompatibilityExclusions(const Config& config){
 std::filesystem::path configPath();
 std::vector<uint8_t> readFile(const std::filesystem::path&);
 void saveFile(const std::filesystem::path&,const std::string&);
-struct WindowInfo { HWND hwnd{}; DWORD pid{}; uint64_t born{}; std::wstring title,cls,path; RECT rect{}; UINT state{}; LONG_PTR style{}; };
+struct WindowInfo { HWND hwnd{}; DWORD pid{}; uint64_t born{}; std::wstring title,cls,path; RECT rect{}; UINT state{}; LONG_PTR style{}; matching::Role role=matching::Role::Main; };
 inline constexpr wchar_t profileSettingsClass[]=L"mwm.ProfileSettings";
 inline constexpr const wchar_t* appWindowClasses[]={
     L"miniWindowManager.Main",L"miniWindowManager.Settings",profileSettingsClass,L"mwm.RuleEditor",L"mwm.editor",
@@ -107,7 +108,8 @@ void pollSavedPositions(Engine&);
 std::wstring savedPositionDiagnostics();
 std::wstring prePlacementDiagnostics();
 enum class RuleEditorMode { Edit, Create, Defaults };
-bool editRuleDialog(HWND,Fields&,RuleEditorMode,const Profile&);
+bool editRuleDialog(HWND,Fields&,RuleEditorMode,const Profile&,size_t editingIndex=SIZE_MAX);
+std::wstring explainMatch(const Fields&,const WindowInfo&,size_t editingIndex);
 void configureRuleEditor(Fields&,std::function<void()> save);
 bool attachWindowTargetDrag(HWND,std::function<void(const WindowInfo&)>,std::function<void(bool)>,std::function<void()> clicked={});
 bool cancelWindowTargetDrag(HWND);
@@ -116,7 +118,30 @@ Fields capture(const WindowInfo&);
 struct Engine {
  HWND host{}; Config* config{}; size_t active{}; bool enabled=true,readOnly=false,displayHold=false,displayExecutePending=false; std::vector<HWINEVENTHOOK> hooks;
  enum class Visibility { Visible, Hidden, Reopening };
- struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{}; bool displayRecoverySkip{},displayRestorePending{};std::wstring matchedTitle;};
+ struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{},watchTitleUntil{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{}; bool displayRecoverySkip{},displayRestorePending{};std::wstring matchedTitle; std::optional<matching::Role> cachedRole;};
+ struct CompiledRule {
+  bool runnable{},validRecord{},imported{},deskImport{};
+  matching::Selectors selectors;
+  CompiledTextPredicate cls,program,caption;
+  bool matchState{}; UINT matchStateMode{};
+  bool matchVDesk{},matchCurrentVDesk{}; int matchVDeskIdx{-1};
+  bool titleRecheck{true}; ULONGLONG titleRecheckMs{2000};
+  bool hasLimit{}; size_t limitCount{1};
+  bool hasDelay{}; ULONGLONG delayMs{500};
+  bool deferStartupSize{};
+  bool moveto{},sizeto{},stateto{},desktopto{};
+  bool lockpos{},locksize{},lockstate{},keeponscreen{};
+  bool activate{},close{},orderto{},clickthrough{};
+  int movetomode{},sizetomode{},statetomode{},state{},order{};
+  int offmode{},offx{25},offy{25};
+  int x{},y{},w{1000},h{700};
+  int desktopTarget{-1},desktoptomode{};
+  bool tretry{true}; ULONGLONG tretryMs{100};
+  std::string displayId,lifecycleId,name;
+  int onOpenCount{},onCloseCount{};
+ };
+ std::vector<matching::RankedRule> matchOrder;
+ std::vector<CompiledRule> compiledRules;
  std::unordered_map<HWND,Track> track;std::unordered_map<HWND,ULONGLONG> minimizing;
  struct Lifecycle { DWORD pid{};uint64_t born{};std::string ruleId;int desktop=-1;bool openPending{},closed{}; };
  std::unordered_map<HWND,Lifecycle> lifecycle;
@@ -127,8 +152,9 @@ struct Engine {
  void runWindowCommands(const Fields&,const std::string&,int);
  std::unordered_map<HWND,std::pair<WindowInfo,LONG_PTR>> styles;
  recovery::GeometryPasses displayRecovery;
- void beginDisplayRecovery();void reapplyDisplayGeometry();bool recoverGeometry(HWND,Track&,const WindowInfo&);
- std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown,displayWaiting,manualMoves; ULONGLONG nextDisplayRetry{};bool dispatching=false,posted=false,executeQueued=false,executeQueuedForce=false; ULONGLONG nextReconcile{};
- bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);void apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false);void restoreStyles();void refreshCompatibilityExclusions();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();
+ void beginDisplayRecovery(bool skipImmediate=false);void reapplyDisplayGeometry();bool recoverGeometry(HWND,Track&,const WindowInfo&,bool* movedOrPending=nullptr);
+ std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown,displayWaiting,manualMoves; ULONGLONG nextDisplayRetry{},nextLifecycleDesktopPoll{};bool dispatching=false,posted=false,executeQueued=false,executeQueuedForce=false,batchSyncDeferred=false,firstOwnershipDirty=false; ULONGLONG nextReconcile{}; UINT timerIntervalMs=80;
+ void compileActiveRules();void adjustTimer(ULONGLONG now);bool hasActiveFastWork(ULONGLONG now) const;
+ bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);bool apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false,bool geometryOnly=false);void restoreStyles();void refreshCompatibilityExclusions();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();void persistAsync();
 };
 }

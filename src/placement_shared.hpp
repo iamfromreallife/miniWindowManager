@@ -6,17 +6,18 @@
 #include <cstddef>
 #include "compatibility_exclusions.hpp"
 namespace mwm::pre {
-inline constexpr wchar_t mappingName[]=L"Local\\miniWindowManager.PrePlacement.v27";
-inline constexpr wchar_t traceName[]=L"Local\\miniWindowManager.PrePlacementTrace.v27";
-inline constexpr wchar_t firstName[]=L"Local\\miniWindowManager.FirstOwnership.v27";
+inline constexpr wchar_t mappingName[]=L"Local\\miniWindowManager.PrePlacement.v29";
+inline constexpr wchar_t traceName[]=L"Local\\miniWindowManager.PrePlacementTrace.v29";
+inline constexpr wchar_t firstName[]=L"Local\\miniWindowManager.FirstOwnership.v29";
 inline constexpr DWORD magic=0x4D575041;
 inline constexpr unsigned capacity=256, chars=512, desktopCapacity=254;
 struct Predicate { int mode; int negate; wchar_t value[chars]; };
 // Conditions that require data unavailable during native creation. These are
 // evaluated by the regular engine, not a separate class of rules.
 enum PendingCondition { PredicateData=1, DesktopData=2, DelayData=4, PlacementData=8 };
-struct Rule { Predicate title, cls, program; int pendingConditions, mainMode, move, size, x,y,w,h, firstLimit;
- int desktopTarget, matchState, maximize, keepOnScreen;
+struct Rule { Predicate title, cls, program; int pendingConditions, priority, move, moveMode, size, x,y,w,h, firstLimit;
+ int desktopTarget, matchState, maximize, keepOnScreen, hasDisplay;
+ RECT displayBounds, displayWork;
 };
 struct alignas(8) Snapshot {
  volatile LONG seq; DWORD version,owner,count,uniform96,revision;
@@ -65,7 +66,7 @@ struct FirstOwner { DWORD hwnd,pid; };
 struct FirstOwners { DWORD count,overflow; FirstOwner windows[firstCapacity]; };
 struct alignas(8) FirstRow { FirstOwners owners; alignas(8) volatile LONG64 claims[firstCapacity]; };
 struct alignas(8) FirstTable { volatile LONG seq; DWORD version,owner,revision,ready,count; FirstRow rows[capacity]; };
-static_assert(sizeof(Rule)==3148 && offsetof(Snapshot,rules)==32);
+static_assert(sizeof(Rule)==3188 && offsetof(Snapshot,rules)==32);
 static_assert(sizeof(FirstRow)==520 && offsetof(FirstTable,rows)==24);
 inline DWORD windowKey(HWND h){return static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(h));}
 inline HWND keyWindow(DWORD key){return reinterpret_cast<HWND>(static_cast<LONG_PTR>(static_cast<LONG>(key)));}

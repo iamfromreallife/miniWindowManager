@@ -47,4 +47,12 @@ std::string escapeMatchLiteral(std::string_view);
 std::optional<std::wstring> singleMatchLiteral(std::wstring_view);
 bool migrateMatchExpressions(Config&);
 bool compareText(int mode,bool negate,const std::wstring& value,const std::wstring& needle);
+struct CompiledTextPredicate {
+ int mode{};
+ bool negate{},malformed{};
+ std::vector<std::vector<std::wstring>> clauses;
+ bool active() const noexcept {return mode!=0;}
+};
+CompiledTextPredicate compileTextPredicate(int mode,bool negate,std::wstring_view needle);
+bool matchCompiledText(const CompiledTextPredicate&,std::wstring_view value,std::wstring* loweredScratch=nullptr);
 }

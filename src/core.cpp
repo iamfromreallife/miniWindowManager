@@ -45,10 +45,10 @@ Fields newRuleFields(const Fields& profileOptions){
  Fields rule={{"name","New rule"},{"caption",""},{"cmpcaption","0"},{"wndclss",""},{"cmpwndclss","0"},
               {"program",""},{"cmpprogram","0"},{"moveto","0"},{"movetomode","0"},{"x","0"},{"y","0"},
               {"sizeto","0"},{"sizetomode","0"},{"w","1000"},{"h","700"},{"stateto","0"},{"mwmEnabled","1"},
-              {"mwmDeferStartupSize","0"},{"titlex","1"},{"titlextime","2000"},{"ignnonmain","1"},{"ignifex","1"},{"ignifexnum","1"},{"tretry","1"},{"tretrytime","100"}};
+              {"mwmDeferStartupSize","0"},{"titlex","1"},{"titlextime","2000"},{"ignifex","1"},{"ignifexnum","1"},{"tretry","1"},{"tretrytime","100"}};
  constexpr std::string_view prefix="default.";
  for(const auto& [key,value]:profileOptions){
-  if(key.starts_with(prefix)&&key!="default.mwmEnabled"&&key!="default.mwmSafetyBlocked"&&key!="default.ignnonmainmode")rule[key.substr(prefix.size())]=value;
+  if(key.starts_with(prefix)&&key!="default.mwmEnabled"&&key!="default.mwmSafetyBlocked"&&key!="default.ignnonmainmode"&&key!="default.ignnonmain")rule[key.substr(prefix.size())]=value;
  }
  return rule;
 }
@@ -151,14 +151,103 @@ bool migrateMatchExpressions(Config& config){
  return true;
 }
 static std::wstring lower(std::wstring_view text){std::wstring s(text);for(auto& c:s)c=(wchar_t)towlower(c);return s;}
+CompiledTextPredicate compileTextPredicate(int mode,bool negate,std::wstring_view needle){
+ CompiledTextPredicate out;
+ out.mode=mode;out.negate=negate;
+ if(!mode)return out;
+ if(mode<1||mode>4){out.malformed=true;return out;}
+ auto normalize=[mode](std::wstring term){
+  if(mode==2)for(auto& ch:term)ch=static_cast<wchar_t>(towlower(ch));
+  return term;
+ };
+ if(needle.find_first_of(L"|,")==std::wstring_view::npos){
+  out.clauses.push_back({normalize(std::wstring(needle))});
+  return out;
+ }
+ bool compound=false;
+ for(size_t i=0;i<needle.size();++i)if(matching::separator(needle[i])){
+  if(i+1<needle.size()&&needle[i+1]==needle[i])++i;
+  else compound=true;
+ }
+ std::vector<std::wstring> currentAnd;
+ size_t start=0;
+ for(size_t i=0;;){
+  if(i<needle.size()&&!matching::separator(needle[i])){++i;continue;}
+  if(i+1<needle.size()&&needle[i+1]==needle[i]){i+=2;continue;}
+  auto term=needle.substr(start,i-start);
+  if(compound){
+   term=matching::trim(term);
+   if(term.empty()){out.malformed=true;out.clauses.clear();return out;}
+  }
+  std::wstring unescaped;unescaped.reserve(term.size());
+  for(size_t j=0;j<term.size();++j){
+   unescaped.push_back(term[j]);
+   if(matching::separator(term[j])&&j+1<term.size()&&term[j+1]==term[j])++j;
+  }
+  currentAnd.push_back(normalize(std::move(unescaped)));
+  if(i==needle.size()){
+   out.clauses.push_back(std::move(currentAnd));
+   break;
+  }
+  if(needle[i]==L','){
+   out.clauses.push_back(std::move(currentAnd));
+   currentAnd.clear();
+  }
+  start=++i;
+ }
+ return out;
+}
+bool matchCompiledText(const CompiledTextPredicate& pred,std::wstring_view value,std::wstring* loweredScratch){
+ if(!pred.mode)return true;
+ if(pred.malformed||pred.mode<1||pred.mode>4)return false;
+ const auto equalI=[](wchar_t a,wchar_t b){return static_cast<wchar_t>(towlower(a))==static_cast<wchar_t>(towlower(b));};
+ std::wstring localLowered;
+ bool haveLowered=loweredScratch&&!loweredScratch->empty()&&loweredScratch->size()==value.size();
+ auto ensureLowered=[&]()->std::wstring_view{
+  if(loweredScratch){
+   if(!haveLowered){
+    loweredScratch->assign(value.begin(),value.end());
+    for(auto& ch:*loweredScratch)ch=static_cast<wchar_t>(towlower(ch));
+    haveLowered=true;
+   }
+   return *loweredScratch;
+  }
+  if(localLowered.size()!=value.size())localLowered=lower(value);
+  return localLowered;
+ };
+ auto literal=[&](std::wstring_view term)->bool{
+  switch(pred.mode){
+   case 1:return value.size()==term.size()&&std::equal(term.begin(),term.end(),value.begin(),equalI);
+   case 2:return term.empty()||(value.size()>=term.size()&&ensureLowered().find(term)!=std::wstring_view::npos);
+   case 3:return value.size()>=term.size()&&std::equal(term.begin(),term.end(),value.begin(),equalI);
+   case 4:return value.size()>=term.size()&&std::equal(term.begin(),term.end(),value.end()-term.size(),equalI);
+   default:return false;
+  }
+ };
+ bool any=false;
+ for(const auto& clause:pred.clauses){
+  bool all=true;
+  for(const auto& term:clause){
+   if(!literal(term)){all=false;break;}
+  }
+  if(all){any=true;break;}
+ }
+ return any!=pred.negate;
+}
 bool compareText(int mode,bool negate,const std::wstring& value,const std::wstring& needle){
  if(!mode)return true;
  if(mode<1||mode>4)return false;
  const auto equalI=[](wchar_t a,wchar_t b){return static_cast<wchar_t>(towlower(a))==static_cast<wchar_t>(towlower(b));};
+ std::optional<std::wstring> loweredValue;
  const auto literal=[&](std::wstring_view term){
   switch(mode){
    case 1:return value.size()==term.size()&&std::equal(term.begin(),term.end(),value.begin(),equalI);
-   case 2:return term.empty()||(value.size()>=term.size()&&lower(value).find(lower(term))!=std::wstring::npos);
+   case 2:{
+    if(term.empty())return true;
+    if(value.size()<term.size())return false;
+    if(!loweredValue)loweredValue=lower(value);
+    return loweredValue->find(lower(term))!=std::wstring::npos;
+   }
    case 3:return value.size()>=term.size()&&std::equal(term.begin(),term.end(),value.begin(),equalI);
    case 4:return value.size()>=term.size()&&std::equal(term.begin(),term.end(),value.end()-term.size(),equalI);
    default:return false;
@@ -200,7 +289,7 @@ static bool removedRuleField(std::string_view key){
                             "matchxnum","matchxnumnum","matchxnumresetprf","matchxnumresetpid",
                             "ignxnum","ignxnumnum","ignxnumresetprf","ignxnumresetpid","ignsmall","ignsmallmode",
                             "ignsw","ignsh","ignlarge","ignlargemode","ignlw","ignlh","ignrect","ignrectmode",
-                            "ignrectrc","ignnonres","ignnonresmode","ignstate","ignstatemode","cmdactive",
+                            "ignnonmain","ignnonmainmode","ignrectrc","ignnonres","ignnonresmode","ignstate","ignstatemode","cmdactive",
                             "assignonce","exclfromupdt","remviewmode","viewmode","iconsize","mwmSortCount",
                             "mouserelative",
                             "lockdesktop","transto","transval","mwmTransparencyPercent",
@@ -209,7 +298,7 @@ static bool removedRuleField(std::string_view key){
  return key.starts_with("cmdenable[")||key.starts_with("cmdtext[")||key.starts_with("mwmSort.");
 }
 static bool pruneRule(Fields& rule){
- const bool restricted=removedMatchOptions(rule);
+ const bool restricted=removedMatchOptions(rule)||(num(rule,"mwmImported")&&num(rule,"ignnonmain")&&num(rule,"ignnonmainmode"));
  const bool paused=restricted&&num(rule,"mwmEnabled",1);
  std::erase_if(rule,[](const auto& entry){return removedRuleField(entry.first);});
  if(restricted){

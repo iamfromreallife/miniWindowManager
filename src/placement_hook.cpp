@@ -21,15 +21,22 @@ struct LastErrorScope {
   restore();return CallNextHookEx(nullptr,code,wp,lp);
  }
 };
-struct ProcessIdentity { wchar_t name[mwm::compatibility::nameChars]{}; bool bypass=true; };
+struct ProcessIdentity {
+ wchar_t name[mwm::compatibility::nameChars]{};
+ wchar_t path[4096]{};
+ int nameLen{};
+ bool pathKnown=false,bypass=true;
+};
 const ProcessIdentity& processIdentity(){
  static const ProcessIdentity identity=[] {
-  ProcessIdentity out{};wchar_t path[32768];
-  const DWORD n=GetModuleFileNameW(nullptr,path,ARRAYSIZE(path));
-  if(!n||n>=ARRAYSIZE(path))return out;
-  const auto name=mwm::compatibility::basename(std::wstring_view(path,n));
+  ProcessIdentity out{};wchar_t fullPath[32768];
+  const DWORD n=GetModuleFileNameW(nullptr,fullPath,ARRAYSIZE(fullPath));
+  if(!n||n>=ARRAYSIZE(fullPath))return out;
+  if(n<ARRAYSIZE(out.path)){std::copy(fullPath,fullPath+n,out.path);out.path[n]=0;out.pathKnown=true;}
+  const auto name=mwm::compatibility::basename(std::wstring_view(fullPath,n));
   if(name.empty()||name.size()>=ARRAYSIZE(out.name))return out;
   std::copy(name.begin(),name.end(),out.name);
+  out.nameLen=static_cast<int>(name.size());
   out.bypass=mwm::startup::unmanagedExecutable(name);
   return out;
  }();
@@ -42,18 +49,52 @@ bool snapshotExcludes(const Snapshot* snap){
  for(DWORD i=0;i<snap->excludedCount;++i){
   const auto& name=snap->excluded[i];
   unsigned n=0;while(n<mwm::compatibility::nameChars&&name[n])++n;
-  if(n&&n<mwm::compatibility::nameChars&&CompareStringOrdinal(identity.name,lstrlenW(identity.name),name,static_cast<int>(n),TRUE)==CSTR_EQUAL)return true;
+  if(n&&n<mwm::compatibility::nameChars&&CompareStringOrdinal(identity.name,identity.nameLen,name,static_cast<int>(n),TRUE)==CSTR_EQUAL)return true;
  }
  return false;
 }
-// Do not retain mapping handles across host restarts. Check only relevant
-// top-level hook events, and recheck in the existing placement snapshot.
+// Reuse one read-only mapping view across nested checks within a single hook
+// invocation, while always releasing handles before returning to the caller so
+// host restarts never encounter stale mapping objects.
+thread_local HANDLE activeSnapMap=nullptr;
+thread_local const Snapshot* activeSnapView=nullptr;
+thread_local unsigned snapScopeDepth=0;
+struct SnapshotScope {
+ SnapshotScope() noexcept {++snapScopeDepth;}
+ ~SnapshotScope() noexcept {
+  if(--snapScopeDepth==0){
+   if(activeSnapView){UnmapViewOfFile(activeSnapView);activeSnapView=nullptr;}
+   if(activeSnapMap){CloseHandle(activeSnapMap);activeSnapMap=nullptr;}
+  }
+ }
+};
+struct SnapshotLease {
+ HANDLE ownMap{};
+ const Snapshot* view{};
+ SnapshotLease() noexcept {
+  if(activeSnapView){view=activeSnapView;return;}
+  HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);
+  if(!map)return;
+  auto mapped=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));
+  if(!mapped){CloseHandle(map);return;}
+  if(snapScopeDepth>0){activeSnapMap=map;activeSnapView=mapped;view=mapped;}
+  else{ownMap=map;view=mapped;}
+ }
+ ~SnapshotLease() noexcept {
+  if(ownMap){if(view)UnmapViewOfFile(view);CloseHandle(ownMap);}
+ }
+ const Snapshot* get() const noexcept {return view;}
+ explicit operator bool() const noexcept {return view!=nullptr;}
+};
 bool configuredBypass(){
- HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);if(!map)return false;
- const auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));
+ SnapshotLease lease;
+ const auto snap=lease.get();
+ if(!snap)return false;
  bool excluded=false;
- if(snap){const LONG seq=snap->seq;MemoryBarrier();if(!(seq&1)&&snap->version==magic)excluded=snapshotExcludes(snap);MemoryBarrier();if(snap->seq!=seq)excluded=false;UnmapViewOfFile(snap);}
- CloseHandle(map);return excluded;
+ const LONG seq=snap->seq;MemoryBarrier();
+ if(!(seq&1)&&snap->version==magic)excluded=snapshotExcludes(snap);
+ MemoryBarrier();if(snap->seq!=seq)excluded=false;
+ return excluded;
 }
 struct Recent {
  HWND hwnd;
@@ -79,23 +120,49 @@ void drainSubclassRefs(){if(subclassDepth||!deferredRefs)return;auto module=defe
 bool fresh(const Snapshot* snap){const auto stamp=heartbeatStamp(snap);return mwm::startup::heartbeatFresh(stamp,heartbeatClock());}
 bool explorerClass(HWND h){wchar_t cls[64]{};return GetClassNameW(h,cls,64)&&!lstrcmpiW(cls,L"CabinetWClass");}
 bool chromiumClass(HWND h){wchar_t cls[64]{};return GetClassNameW(h,cls,64)&&!lstrcmpiW(cls,L"Chrome_WidgetWin_1");}
-void forget(HWND h){for(auto& r:recent)if(r.hwnd==h)r={};}
-HWND* hiddenEntry(HWND h){for(auto& window:hiddenWindows)if(window==h)return &window;return nullptr;}
+void forget(HWND h){if(!h)return;for(auto& r:recent)if(r.hwnd==h)r={};}
+bool hasRecent(HWND h) noexcept {if(!h)return false;for(const auto& r:recent)if(r.hwnd==h)return true;return false;}
+HWND* hiddenEntry(HWND h){if(!h)return nullptr;for(auto& window:hiddenWindows)if(window==h)return &window;return nullptr;}
 void forgetHidden(HWND h){if(auto entry=hiddenEntry(h))*entry=nullptr;}
-void remember(HWND h,unsigned matchedRule,DWORD revision,DWORD owner){forget(h);auto& r=recent[cursor++%128];r={};r.hwnd=h;r.time=GetTickCount64();r.browser=chromiumClass(h);r.explorer=explorerClass(h);r.matchedRule=matchedRule;r.candidateRule=capacity;r.revision=revision;r.owner=owner;}
-Recent* pendingEntry(HWND h,bool allowVisible=false){for(auto& r:recent)if(r.hwnd==h){const auto now=GetTickCount64();if(mwm::startup::startupExpired(r.browser,r.explorer,now-r.time,r.visibleSince?now-r.visibleSince:0,r.visibleSince!=0)||IsIconic(h)){r={};return nullptr;}return (allowVisible||!IsWindowVisible(h))?&r:nullptr;}return nullptr;}
+void remember(HWND h,unsigned matchedRule,DWORD revision,DWORD owner){if(!h)return;forget(h);auto& r=recent[cursor++%128];r={};r.hwnd=h;r.time=GetTickCount64();r.browser=chromiumClass(h);r.explorer=explorerClass(h);r.matchedRule=matchedRule;r.candidateRule=capacity;r.revision=revision;r.owner=owner;}
+Recent* pendingEntry(HWND h,bool allowVisible=false){if(!h)return nullptr;for(auto& r:recent)if(r.hwnd==h){const auto now=GetTickCount64();if(mwm::startup::startupExpired(r.browser,r.explorer,now-r.time,r.visibleSince?now-r.visibleSince:0,r.visibleSince!=0)||IsIconic(h)){r={};return nullptr;}return (allowVisible||!IsWindowVisible(h))?&r:nullptr;}return nullptr;}
 bool pending(HWND h){return pendingEntry(h)!=nullptr;}
+constexpr wchar_t asciiLower(wchar_t c) noexcept {return (c>=L'A'&&c<=L'Z')?static_cast<wchar_t>(c+32):c;}
+bool asciiOnly(const wchar_t* s,int n) noexcept {
+ wchar_t mask=0;
+ for(int i=0;i<n;++i)mask|=s[i];
+ return (mask&0xFF80)==0;
+}
+bool asciiEqualI(const wchar_t* a,const wchar_t* b,int n) noexcept {
+ for(int i=0;i<n;++i)if(asciiLower(a[i])!=asciiLower(b[i]))return false;
+ return true;
+}
 int match(const Predicate& p,const wchar_t* value,bool known){
  if(!p.mode)return 1;if(!known||p.mode<1||p.mode>4)return -1;
  const int n=lstrlenW(value);
+ const bool valueAscii=asciiOnly(value,n);
  const auto literal=[&](std::wstring_view term){
   const int m=static_cast<int>(term.size());
+  if(valueAscii&&asciiOnly(term.data(),m)){
+   if(p.mode==1)return n==m&&asciiEqualI(value,term.data(),m);
+   if(p.mode==2){
+    if(!m)return true;
+    if(n<m)return false;
+    const wchar_t first=asciiLower(term[0]);
+    for(int i=0;i<=n-m;++i)
+     if(asciiLower(value[i])==first&&asciiEqualI(value+i+1,term.data()+1,m-1))return true;
+    return false;
+   }
+   return n>=m&&(!m||asciiEqualI(value+(p.mode==4?n-m:0),term.data(),m));
+  }
   if(p.mode==1)return CompareStringOrdinal(value,n,term.data(),m,TRUE)==CSTR_EQUAL;
   if(p.mode==2){if(!m)return true;for(int i=0;i<=n-m;++i)if(CompareStringOrdinal(value+i,m,term.data(),m,TRUE)==CSTR_EQUAL)return true;return false;}
   return n>=m&&(!m||CompareStringOrdinal(value+(p.mode==4?n-m:0),m,term.data(),m,TRUE)==CSTR_EQUAL);
  };
+ unsigned pLen=0;while(pLen<chars&&p.value[pLen])++pLen;
+ if(pLen==chars)return 0;
  wchar_t scratch[chars];
- return mwm::matching::expression(p.mode,p.negate!=0,p.value,scratch,chars,literal)?1:0;
+ return mwm::matching::expression(p.mode,p.negate!=0,std::wstring_view(p.value,pLen),scratch,chars,literal)?1:0;
 }
 Result pendingResult(int mask){
  if(mask&DesktopData)return DesktopPending;
@@ -121,7 +188,7 @@ bool sameStartupRules(const Snapshot* snap,const Recent& entry){
         (candidate==capacity||candidate<snap->count);
 }
 Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* explorer,GUID* desktop=nullptr,bool* canMatchLater=nullptr,const Recent* startup=nullptr,bool* maximize=nullptr,bool geometryOnly=false){
- wchar_t cls[chars]{},title[2048]{},path[4096]{};
+ wchar_t cls[chars]{},title[2048]{};
  int cl=GetClassNameW(hw,cls,chars);
  const bool unicode=IsWindowUnicode(hw)!=FALSE;
  if((!cl||cl>=chars-1)&&!late&&unicode&&cs->lpszClass&&!IS_INTRESOURCE(cs->lpszClass)){cl=0;while(cl<(int)chars-1&&cs->lpszClass[cl]){cls[cl]=cs->lpszClass[cl];++cl;}if(cl==(int)chars-1)cl=0;else cls[cl]=0;}
@@ -144,25 +211,54 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
   auto n=captionFn?captionFn(hw,title,2048):static_cast<int>(DefWindowProcW(hw,WM_GETTEXT,2048,reinterpret_cast<LPARAM>(title)));
   titleKnown=n>0&&n<2047;
  }
- // Do not call an application-specific window procedure to retrieve a title.
- DWORD pn=GetModuleFileNameW(nullptr,path,4096);bool pathKnown=pn>0&&pn<4096;
- const bool deferSize=mwm::startup::deferNativeStartupSize(cls);
+ // Use cached immutable process image path instead of querying every event.
+ const auto& procId=processIdentity();
+ const wchar_t* path=procId.path;
+ const bool pathKnown=procId.pathKnown;
+ const auto role=pathKnown&&mwm::matching::pickerProcess(path)?mwm::matching::Role::Picker:
+     mwm::matching::windowRole(hw,cls,cs->dwExStyle,late?nullptr:cs->hwndParent);
+ const bool deferSize=mwm::startup::deferNativeStartupSize(cls)||role==mwm::matching::Role::Picker;
+ int pendingRank=0;
  auto context=GetThreadDpiAwarenessContext();if(GetAwarenessFromDpiAwarenessContext(context)!=DPI_AWARENESS_PER_MONITOR_AWARE&&!snap->uniform96)return DpiUnsafe;
  // If the caption is temporarily unavailable, reuse ONLY the rule already
  // proved at creation, under the same published revision and owner. Never
  // guess which of several PWA windows is opening based on class alone.
  unsigned cached=capacity;
  if(late&&!titleKnown){auto e=pendingEntry(hw,true);if(e){auto candidate=e->waitingFirst?e->candidateRule:e->matchedRule;if(mwm::startup::cacheUsable(titleKnown,candidate,snap->count,e->revision,snap->revision,e->owner,snap->owner))cached=candidate;}}
- for(unsigned i=(cached<capacity?cached:0);i<snap->count;++i){
+ const DWORD snapCount=snap->count;
+ if(snapCount>capacity)return StaleSnapshot;
+ for(unsigned i=(cached<capacity?cached:0);i<snapCount;++i){
   if(cached<capacity&&i!=cached)break;
+  // Reject non-matching class or program predicates before copying the full 3 KB rule.
+  int b=1;
+  if(snap->rules[i].cls.mode){
+   Predicate clsPred=snap->rules[i].cls;clsPred.value[chars-1]=0;
+   MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
+   b=match(clsPred,cls,true);
+   if(!b)continue;
+  }
+  int c=1;
+  if(snap->rules[i].program.mode){
+   Predicate progPred=snap->rules[i].program;progPred.value[chars-1]=0;
+   MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
+   c=match(progPred,path,pathKnown);
+   if(!c)continue;
+  }
   Rule r=snap->rules[i];MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
-  int a=cached==i?1:match(r.title,title,titleKnown),b=match(r.cls,cls,true),c=match(r.program,path,pathKnown);
-  if(!b||!c)continue;
+  int a=cached==i?1:match(r.title,title,titleKnown);
   // Class and executable cannot change for this HWND. Track a title mismatch
   // only if the other selectors could match, so unrelated apps open normally.
   if(canMatchLater)*canMatchLater=true;
-  if(!a)continue;
-  if(r.mainMode>=0&&mwm::matching::isSecondaryWindow(hw,cs->dwExStyle,late?nullptr:cs->hwndParent))continue;
+  const auto positive=[](const Predicate& p){return p.negate||!p.value[0]?0:p.mode;};
+  const mwm::matching::Selectors fields{positive(r.title),positive(r.cls),positive(r.program)};
+  if(!fields.accepts(role))continue;
+  // Rows arrive in the host's stable priority order. Never claim a startup
+  // slot for a fallback while a more specific title is still provisional.
+  if(!a){
+   if(fields.mayGainTitle(!titleKnown)&&r.matchState<=0)pendingRank=std::max(pendingRank,r.priority);
+   continue;
+  }
+  if(mwm::matching::waitForTitle(pendingRank,fields,0))return UnknownTitleOrPath;
   // Layout-sensitive windows require their own original dimensions.
   // Leave resizing to the host's normal post-show SetWindowPos / WM_SIZE.
   const bool resize=r.size&&!deferSize;
@@ -175,18 +271,51 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
   if(mwm::startup::checkHiddenCaptionPeer(r.title.mode,r.title.negate!=0,static_cast<unsigned>(r.firstLimit),cls)&&
      mwm::startup::hasHiddenCaptionPeer(hw,GetCurrentProcessId(),[&](const wchar_t* caption){return match(r.title,caption,true)==1;}))return UnknownTitleOrPath;
   MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;if(r.pendingConditions)return pendingResult(r.pendingConditions);if(!r.move&&!resize&&(geometryOnly||(r.desktopTarget<0&&!maximizeOnShow)))return NoGeometry;
-  int x=r.move?r.x:cs->x,y=r.move?r.y:cs->y,w=resize?r.w:cs->cx,h=resize?r.h:cs->cy;
+  int x=cs->x,y=cs->y,w=resize?r.w:cs->cx,h=resize?r.h:cs->cy;
+  if(r.move){
+   if(r.moveMode==0||r.moveMode==1){
+    if(r.hasDisplay){
+     const int dw=std::max(0,int(r.displayBounds.right-r.displayBounds.left)-1);
+     const int dh=std::max(0,int(r.displayBounds.bottom-r.displayBounds.top)-1);
+     x=int(r.displayBounds.left)+std::clamp(r.x,0,dw);
+     y=int(r.displayBounds.top)+std::clamp(r.y,0,dh);
+    }else{x=r.x;y=r.y;}
+   }else if(r.moveMode==2){
+    if(w<=0||h<=0||w>32768||h>32768)return InvalidGeometry;
+    RECT area=r.displayWork;
+    if(!r.hasDisplay){
+     MONITORINFO mi{sizeof mi};
+     if(!GetMonitorInfoW(MonitorFromWindow(hw,MONITOR_DEFAULTTONEAREST),&mi))return InvalidGeometry;
+     area=mi.rcWork;
+    }
+    x=int(area.left)+(int(area.right-area.left)-w)/2+r.x;
+    y=int(area.top)+(int(area.bottom-area.top)-h)/2+r.y;
+   }else if(r.moveMode==4){
+    if(w<=0||h<=0||w>32768||h>32768)return InvalidGeometry;
+    x=r.x-w/2+(r.hasDisplay?int(r.displayBounds.left):0);
+    y=r.y-h/2+(r.hasDisplay?int(r.displayBounds.top):0);
+   }else return PlacementPending;
+   if(r.hasDisplay){
+    if(w<=0||h<=0||w>32768||h>32768)return InvalidGeometry;
+    x=std::clamp(x,int(r.displayBounds.left),std::max(int(r.displayBounds.left),int(r.displayBounds.right)-w));
+    y=std::clamp(y,int(r.displayBounds.top),std::max(int(r.displayBounds.top),int(r.displayBounds.bottom)-h));
+   }
+  }
   if(r.keepOnScreen&&r.move){
    if(w<=0||h<=0||w>32768||h>32768||x< -100000||x>100000||y< -100000||y>100000)return InvalidGeometry;
-   const RECT target{x,y,x+w,y+h};
-   MONITORINFO monitor{sizeof monitor};
-   if(!GetMonitorInfoW(MonitorFromRect(&target,MONITOR_DEFAULTTONEAREST),&monitor))return InvalidGeometry;
-   if(resize){
-    w=std::min(w,int(monitor.rcWork.right-monitor.rcWork.left));
-    h=std::min(h,int(monitor.rcWork.bottom-monitor.rcWork.top));
+   RECT work=r.displayWork;
+   if(!r.hasDisplay){
+    const RECT target{x,y,x+w,y+h};
+    MONITORINFO monitor{sizeof monitor};
+    if(!GetMonitorInfoW(MonitorFromRect(&target,MONITOR_DEFAULTTONEAREST),&monitor))return InvalidGeometry;
+    work=monitor.rcWork;
    }
-   x=std::clamp(x,int(monitor.rcWork.left),std::max(int(monitor.rcWork.left),int(monitor.rcWork.right)-w));
-   y=std::clamp(y,int(monitor.rcWork.top),std::max(int(monitor.rcWork.top),int(monitor.rcWork.bottom)-h));
+   if(resize){
+    w=std::min(w,int(work.right-work.left));
+    h=std::min(h,int(work.bottom-work.top));
+   }
+   x=std::clamp(x,int(work.left),std::max(int(work.left),int(work.right)-w));
+   y=std::clamp(y,int(work.top),std::max(int(work.top),int(work.bottom)-h));
   }
   MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
   if(r.firstLimit){auto decision=firstWindowAdmission(hw,snap,i,static_cast<unsigned>(r.firstLimit));
@@ -204,7 +333,9 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
   if(maximize)*maximize=maximizeOnShow;
   bool changed=(r.move&&(cs->x!=x||cs->y!=y))||(resize&&(cs->cx!=w||cs->cy!=h));
   if(r.move){cs->x=x;cs->y=y;}if(resize){cs->cx=w;cs->cy=h;}if(!late)remember(hw,i,snap->revision,snap->owner);else if(auto e=pendingEntry(hw,true)){e->matchedRule=i;e->candidateRule=capacity;e->waitingFirst=false;e->revision=snap->revision;e->owner=snap->owner;}return changed?Applied:AlreadyCorrect;
- }return NoMatch;
+ }
+ MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
+ return NoMatch;
 }
 bool topLevelCreation(LPARAM lp){__try{auto c=reinterpret_cast<CBT_CREATEWNDW*>(lp);return c&&c->lpcs&&!(c->lpcs->style&WS_CHILD);}__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
 Result guarded(const Snapshot* snap,HWND h,LPARAM lp,bool late,bool* explorer,bool* canMatchLater){__try{
@@ -302,9 +433,10 @@ UINT_PTR subclassId(){return reinterpret_cast<UINT_PTR>(&ExplorerStartupProc);}
 bool hasSubclass(HWND h){DWORD_PTR ref=0;return GetWindowSubclass(h,ExplorerStartupProc,subclassId(),&ref)!=FALSE;}
 bool snapshotMatches(const Recent* e,bool keepOnBusy=false){
  if(!e||!e->created)return false;
- HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);if(!map)return false;
- auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));bool ok=false;
- if(snap){auto seq=snap->seq;MemoryBarrier();ok=!(seq&1)&&snap->version==magic&&snap->owner!=GetCurrentProcessId()&&fresh(snap)&&snap->count<=capacity&&sameStartupRules(snap,*e)&&!snapshotExcludes(snap);MemoryBarrier();const bool busy=(seq&1)||snap->seq!=seq;ok=busy?keepOnBusy:ok;UnmapViewOfFile(snap);}CloseHandle(map);return ok;
+ SnapshotLease lease;
+ auto snap=lease.get();bool ok=false;
+ if(snap){auto seq=snap->seq;MemoryBarrier();ok=!(seq&1)&&snap->version==magic&&snap->owner!=GetCurrentProcessId()&&fresh(snap)&&snap->count<=capacity&&sameStartupRules(snap,*e)&&!snapshotExcludes(snap);MemoryBarrier();const bool busy=(seq&1)||snap->seq!=seq;ok=busy?keepOnBusy:ok;}
+ return ok;
 }
 void removeExplorerSubclass(HWND h,UINT_PTR id,DWORD_PTR ref){
  if(RemoveWindowSubclass(h,ExplorerStartupProc,id)){
@@ -341,7 +473,7 @@ bool maximizeShow(HWND h,WINDOWPOS& position,const CREATESTRUCTW& normal){
  position.flags=(position.flags&~(SWP_NOMOVE|SWP_NOSIZE))|SWP_FRAMECHANGED;
  return true;
 }
-Result editProposedGeometry(HWND h,LPARAM lp,const Recent& entry,bool requestDesktop=true){__try{
+Result editProposedGeometryGuarded(const Snapshot* snap,HWND h,LPARAM lp,const Recent& entry,bool requestDesktop){__try{
  auto pos=reinterpret_cast<WINDOWPOS*>(lp);if(!pos||pos->hwnd!=h)return Ineligible;
  if(!mwm::startup::precommitAllowed((pos->flags&SWP_HIDEWINDOW)!=0,(pos->flags&SWP_SHOWWINDOW)!=0,(pos->flags&SWP_NOMOVE)!=0,(pos->flags&SWP_NOSIZE)!=0,IsIconic(h)!=FALSE,IsZoomed(h)!=FALSE))return Ineligible;
  RECT rect{};
@@ -352,11 +484,11 @@ Result editProposedGeometry(HWND h,LPARAM lp,const Recent& entry,bool requestDes
  // Do not reject an incomplete proposal before evaluating a fixed rule.
  // The final values below must still be valid before touching WINDOWPOS.
  const int x=cs.x,y=cs.y,w=cs.cx,height=cs.cy;
- HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);if(!map)return StaleSnapshot;
- auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));Result outcome=StaleSnapshot;bool explorer=true;
+ if(!snap)return StaleSnapshot;
+ Result outcome=StaleSnapshot;bool explorer=true;
  const bool firstShow=(pos->flags&SWP_SHOWWINDOW)!=0&&!IsWindowVisible(h);
  GUID desktop{};bool maximize=false;
- if(snap){outcome=place(snap,h,&cs,true,&explorer,requestDesktop&&firstShow?&desktop:nullptr,nullptr,&entry,&maximize);UnmapViewOfFile(snap);}CloseHandle(map);
+ outcome=place(snap,h,&cs,true,&explorer,requestDesktop&&firstShow?&desktop:nullptr,nullptr,&entry,&maximize);
  if(outcome==Applied&&pendingEntry(h,true)&&!IsIconic(h)&&!IsZoomed(h)){
   if(cs.cx<=0||cs.cy<=0||cs.cx>32768||cs.cy>32768||cs.x< -100000||cs.x>100000||cs.y< -100000||cs.y>100000)return InvalidGeometry;
   if(cs.x!=x||cs.y!=y){pos->x=cs.x;pos->y=cs.y;pos->flags&=~SWP_NOMOVE;}
@@ -373,6 +505,14 @@ Result editProposedGeometry(HWND h,LPARAM lp,const Recent& entry,bool requestDes
  }
  return outcome;
  }__except(EXCEPTION_EXECUTE_HANDLER){return Fault;}}
+Result editProposedGeometry(HWND h,LPARAM lp,const Recent& entry,bool requestDesktop=true){
+ SnapshotLease lease;
+ return editProposedGeometryGuarded(lease.get(),h,lp,entry,requestDesktop);
+}
+bool isHideProposal(LPARAM lp){__try{
+ const auto* pos=reinterpret_cast<const WINDOWPOS*>(lp);
+ return pos&&(pos->flags&SWP_HIDEWINDOW)!=0;
+ }__except(EXCEPTION_EXECUTE_HANDLER){return false;}}
 bool isShowProposal(HWND window,LPARAM lp){__try{
  const auto* pos=reinterpret_cast<const WINDOWPOS*>(lp);
  return pos&&pos->hwnd==window&&(pos->flags&SWP_SHOWWINDOW)&&!(pos->flags&SWP_HIDEWINDOW);
@@ -387,6 +527,7 @@ void keepWindowPosInBackground(HWND window,LPARAM lp){__try{
  }__except(EXCEPTION_EXECUTE_HANDLER){}}
 LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PTR id,DWORD_PTR ref){
  LastErrorScope lastError;
+ SnapshotScope snapScope;
  ++subclassDepth;
  // Never make a persistent callback out of the startup handler. Timeout,
  // minimization, user dragging, destruction and host shutdown all detach it.
@@ -461,10 +602,11 @@ Result correctStartup(HWND h,bool* explorer,bool lateCaption,bool allowVisible,b
  CREATESTRUCTW cs{};cs.style=static_cast<LONG>(GetWindowLongPtrW(h,GWL_STYLE));cs.dwExStyle=static_cast<DWORD>(GetWindowLongPtrW(h,GWL_EXSTYLE));cs.x=rect.left;cs.y=rect.top;cs.cx=rect.right-rect.left;cs.cy=rect.bottom-rect.top;
  if(cs.cx<=0||cs.cx>32768||cs.cy<=0||cs.cy>32768)return InvalidGeometry;
  int x=cs.x,y=cs.y,w=cs.cx,height=cs.cy;
- HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);if(!map)return StaleSnapshot;
- auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));Result result=StaleSnapshot;
+ SnapshotLease lease;
+ auto snap=lease.get();if(!snap)return StaleSnapshot;
+ Result result=StaleSnapshot;
  GUID desktop{};
- if(snap){result=place(snap,h,&cs,true,explorer,checkDesktop&&!visible?&desktop:nullptr,nullptr,nullptr,nullptr,reopening);UnmapViewOfFile(snap);}CloseHandle(map);
+ result=place(snap,h,&cs,true,explorer,checkDesktop&&!visible?&desktop:nullptr,nullptr,nullptr,nullptr,reopening);
  if(result==AlreadyCorrect)requestStartupDesktop(h,desktop,firstShow);
  if(result!=Applied)return result;
  if(IsIconic(h)||(!visible&&IsWindowVisible(h)))return Ineligible;
@@ -519,7 +661,19 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPAR
  if(code<0||bypassProcess())return lastError.next(code,wp,lp);
  drainSubclassRefs();
  auto h=reinterpret_cast<HWND>(wp);
- if((code==HCBT_ACTIVATE||code==HCBT_MINMAX||code==HCBT_MOVESIZE||(code==HCBT_CREATEWND&&topLevelCreation(lp)))&&configuredBypass()){
+ if(code==HCBT_DESTROYWND){forget(h);forgetHidden(h);return lastError.next(code,wp,lp);}
+ if(code!=HCBT_CREATEWND&&code!=HCBT_MOVESIZE&&code!=HCBT_ACTIVATE&&code!=HCBT_MINMAX)
+  return lastError.next(code,wp,lp);
+ if(code==HCBT_MINMAX&&(LOWORD(lp)==SW_MINIMIZE||LOWORD(lp)==SW_SHOWMINIMIZED||LOWORD(lp)==SW_SHOWMINNOACTIVE||LOWORD(lp)==SW_FORCEMINIMIZE)){
+  forget(h);forgetHidden(h);return lastError.next(code,wp,lp);
+ }
+ // Skip mapping shared memory on irrelevant CBT notifications for untracked windows.
+ const bool tracked=hasRecent(h);
+ if(code==HCBT_CREATEWND){if(!topLevelCreation(lp))return lastError.next(code,wp,lp);}
+ else if(code==HCBT_MOVESIZE||code==HCBT_MINMAX){if(!tracked)return lastError.next(code,wp,lp);}
+ else if(code==HCBT_ACTIVATE){if(!tracked&&!desktopGuard(h))return lastError.next(code,wp,lp);}
+ SnapshotScope snapScope;
+ if(configuredBypass()){
   forget(h);forgetHidden(h);return lastError.next(code,wp,lp);
  }
  if(code==HCBT_ACTIVATE&&shouldKeepDesktop(h,lp)){reportDesktop(3);return 1;}
@@ -529,9 +683,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPAR
   const bool keyboardRestore=GetAsyncKeyState(VK_DOWN)<0&&(GetAsyncKeyState(VK_LWIN)<0||GetAsyncKeyState(VK_RWIN)<0);
   if(entry&&keyboardRestore)entry->maximizedAt=0;
   if(protectingMaximize(entry)&&snapshotMatches(entry,true))return 1;
- }
- if(code==HCBT_DESTROYWND||(code==HCBT_MINMAX&&(LOWORD(lp)==SW_MINIMIZE||LOWORD(lp)==SW_SHOWMINIMIZED||LOWORD(lp)==SW_SHOWMINNOACTIVE||LOWORD(lp)==SW_FORCEMINIMIZE))){
-  forget(h);forgetHidden(h);
  }
  // Keep the previous behavior for other apps. Explorer's temporary handler
  // is cancelled by WM_ENTERSIZEMOVE rather than programmatic moves.
@@ -544,20 +695,16 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPAR
   }
  }
  if(!correcting&&(code==HCBT_CREATEWND||code==HCBT_MOVESIZE)){DWORD pid=0;auto tid=GetWindowThreadProcessId(h,&pid);bool late=code==HCBT_MOVESIZE;
-  if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()&&(late?pending(h):topLevelCreation(lp))){
-   HANDLE map=OpenFileMappingW(FILE_MAP_READ,FALSE,mappingName);
-   if(map){
-    auto snap=static_cast<const Snapshot*>(MapViewOfFile(map,FILE_MAP_READ,0,0,sizeof(Snapshot)));
-    if(snap){
-     bool explorer=false,canMatchLater=false;
-     auto result=guarded(snap,h,lp,late,&explorer,&canMatchLater);
-     if(!late&&(result==UnknownTitleOrPath||(result==NoMatch&&canMatchLater)||result==ConditionPending||
-       result==DesktopPending||result==DelayPending||
-       result==PlacementPending||result==InvalidGeometry||result==ClassUnavailable||result==StaleSnapshot))
-      remember(h,capacity,snap->revision,snap->owner);
-     UnmapViewOfFile(snap);report(result,explorer,late?1u:0u);
-    }
-    CloseHandle(map);
+  if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()&&(late?pending(h):true)){
+   SnapshotLease lease;
+   if(auto snap=lease.get()){
+    bool explorer=false,canMatchLater=false;
+    auto result=guarded(snap,h,lp,late,&explorer,&canMatchLater);
+    if(!late&&(result==UnknownTitleOrPath||(result==NoMatch&&canMatchLater)||result==ConditionPending||
+      result==DesktopPending||result==DelayPending||
+      result==PlacementPending||result==InvalidGeometry||result==ClassUnavailable||result==StaleSnapshot))
+     remember(h,capacity,snap->revision,snap->owner);
+    report(result,explorer,late?1u:0u);
    }
   }
  }
@@ -569,31 +716,52 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
  if(code<0||bypassProcess())return lastError.next(code,wp,lp);
  drainSubclassRefs();
  if(code==HC_ACTION&&lp&&!correcting){auto data=reinterpret_cast<const CWPRETSTRUCT*>(lp);
-  if(data->message==WM_NCCREATE||data->message==WM_CREATE||data->message==WM_SETTEXT||data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW||data->message==WM_ENTERSIZEMOVE||data->message==WM_NCDESTROY){
+  const UINT msg=data->message;
+  if(msg==WM_NCCREATE||msg==WM_CREATE||msg==WM_SETTEXT||msg==WM_WINDOWPOSCHANGED||msg==WM_SHOWWINDOW||msg==WM_ENTERSIZEMOVE||msg==WM_NCDESTROY){
+   if(msg==WM_NCDESTROY||msg==WM_ENTERSIZEMOVE){
+    DWORD pid=0;auto tid=GetWindowThreadProcessId(data->hwnd,&pid);
+    if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()){
+     forget(data->hwnd);
+     if(msg==WM_NCDESTROY){mwm::trayMenu::clear(data->hwnd);forgetHidden(data->hwnd);}
+    }
+    return lastError.next(code,wp,lp);
+   }
+   // Fast local filter: ignore routine WM_WINDOWPOSCHANGED / WM_SETTEXT on
+   // ordinary non-startup windows without opening or mapping shared memory.
+   if(!hasRecent(data->hwnd)){
+    bool relevant=false;
+    if(msg==WM_SHOWWINDOW)relevant=hiddenEntry(data->hwnd)!=nullptr;
+    else if(msg==WM_WINDOWPOSCHANGED){
+     relevant=hiddenEntry(data->hwnd)!=nullptr||(data->lParam&&isHideProposal(data->lParam));
+    }else if(msg==WM_CREATE){
+     relevant=explorerClass(data->hwnd);
+    }
+    if(!relevant)return lastError.next(code,wp,lp);
+   }
    DWORD pid=0;auto tid=GetWindowThreadProcessId(data->hwnd,&pid);
    if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()){
+    SnapshotScope snapScope;
     if(GetAncestor(data->hwnd,GA_ROOT)==data->hwnd&&configuredBypass()){
      forget(data->hwnd);forgetHidden(data->hwnd);return lastError.next(code,wp,lp);
     }
-    if(data->message==WM_NCDESTROY||data->message==WM_ENTERSIZEMOVE||(data->message==WM_CREATE&&data->lResult==-1)||(data->message==WM_NCCREATE&&!data->lResult)){
+    if((msg==WM_CREATE&&data->lResult==-1)||(msg==WM_NCCREATE&&!data->lResult)){
      forget(data->hwnd);
-     if(data->message==WM_NCDESTROY){mwm::trayMenu::clear(data->hwnd);forgetHidden(data->hwnd);}
     }
     else {
      if(handleReopening(*data))return lastError.next(code,wp,lp);
      // A cold Explorer GUI thread can miss the creation match. Recover only
      // during a successful real WM_CREATE, never on an ordinary existing window.
-     if(data->message==WM_CREATE&&!pendingEntry(data->hwnd,true)&&explorerClass(data->hwnd)&&IsWindowUnicode(data->hwnd)&&!(GetWindowLongPtrW(data->hwnd,GWL_STYLE)&WS_CHILD)){
+     if(msg==WM_CREATE&&!pendingEntry(data->hwnd,true)&&explorerClass(data->hwnd)&&IsWindowUnicode(data->hwnd)&&!(GetWindowLongPtrW(data->hwnd,GWL_STYLE)&WS_CHILD)){
       remember(data->hwnd,capacity,0,0);
       HANDLE map=OpenFileMappingW(FILE_MAP_WRITE,FALSE,traceName);if(map){auto t=static_cast<Trace*>(MapViewOfFile(map,FILE_MAP_WRITE,0,0,sizeof(Trace)));if(t){InterlockedIncrement(&t->explorerCreateRecovery);UnmapViewOfFile(t);}CloseHandle(map);}
      }
      if(auto entry=pendingEntry(data->hwnd,true)){
-     if(data->message==WM_NCCREATE||data->message==WM_CREATE){
+     if(msg==WM_NCCREATE||msg==WM_CREATE){
       entry->created=true;
       entry->browser=chromiumClass(data->hwnd);entry->explorer=explorerClass(data->hwnd);
       // Some apps show their top-level window inside WM_CREATE itself.
       attachExplorerSubclass(data->hwnd,entry);
-      if(data->message==WM_NCCREATE)return lastError.next(code,wp,lp);
+      if(msg==WM_NCCREATE)return lastError.next(code,wp,lp);
      }
      if(entry->created){
       bool visible=IsWindowVisible(data->hwnd)!=FALSE;
@@ -603,17 +771,17 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
       // Chromium PWAs may finish setting the caption long after their first
       // show. Do not lose that match because unrelated hidden attempts were
       // exhausted. Run only on a real caption update, with a bounded lifetime.
-      if(visible&&((entry->browser&&(data->message==WM_SETTEXT||(entry->matchedRule==capacity&&(data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW))))||(!isExplorer&&entry->matchedRule==capacity&&data->message==WM_SETTEXT))){
+      if(visible&&((entry->browser&&(msg==WM_SETTEXT||(entry->matchedRule==capacity&&(msg==WM_WINDOWPOSCHANGED||msg==WM_SHOWWINDOW))))||(!isExplorer&&entry->matchedRule==capacity&&msg==WM_SETTEXT))){
        if(entry->visibleCorrections<3){correcting=true;bool explorer=false;auto outcome=guardedCorrection(data->hwnd,&explorer,true,true);correcting=false;report(outcome,explorer,3u);if(auto matched=pendingEntry(data->hwnd,true))attachExplorerSubclass(data->hwnd,matched);}
        return lastError.next(code,wp,lp);
       }
       if((!visible&&entry->corrections>=3)||(visible&&((!isExplorer&&entry->corrections>=3)||entry->visibleCorrections>=mwm::startup::visibleBudget(isExplorer))))return lastError.next(code,wp,lp);
       if(visible&&isExplorer&&GetTickCount64()-entry->visibleSince>500){if(!hasSubclass(data->hwnd))forget(data->hwnd);return lastError.next(code,wp,lp);}
-      if(!visible||data->message==WM_SETTEXT||data->message==WM_WINDOWPOSCHANGED||data->message==WM_SHOWWINDOW){
-       if(!visible||entry->matchedRule!=capacity||data->message==WM_SETTEXT){
-        const bool showing=data->message==WM_SHOWWINDOW&&data->wParam;
+      if(!visible||msg==WM_SETTEXT||msg==WM_WINDOWPOSCHANGED||msg==WM_SHOWWINDOW){
+       if(!visible||entry->matchedRule!=capacity||msg==WM_SETTEXT){
+        const bool showing=msg==WM_SHOWWINDOW&&data->wParam;
         correcting=true;bool explorer=false;
-        auto outcome=guardedCorrection(data->hwnd,&explorer,data->message==WM_SETTEXT,true,showing||data->message==WM_CREATE,showing);
+        auto outcome=guardedCorrection(data->hwnd,&explorer,msg==WM_SETTEXT,true,showing||msg==WM_CREATE,showing);
         correcting=false;report(outcome,explorer,visible?3u:2u);if(auto matched=pendingEntry(data->hwnd,true))attachExplorerSubclass(data->hwnd,matched);
        }
       }

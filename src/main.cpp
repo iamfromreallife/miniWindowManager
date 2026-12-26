@@ -12,6 +12,7 @@
 #include "windows_startup.hpp"
 #include "runtime_recovery.hpp"
 #include <windowsx.h>
+#include <dbt.h>
 #include <functional>
 #include <fstream>
 #include <sstream>
@@ -40,11 +41,13 @@ constexpr UINT COLUMN_ORDER_CHANGED=WM_APP+95;
 constexpr UINT_PTR RULE_FLASH_TIMER=2;
 constexpr UINT_PTR RULE_DRAG_TIMER=3;
 constexpr UINT_PTR TRAY_HEALTH_TIMER=4;
+constexpr UINT_PTR DISPLAY_SETTLE_TIMER=5;
+constexpr GUID monitorDeviceInterfaceGuid{0xe6f07b5f,0xee97,0x4a90,{0xb0,0x76,0x33,0xf5,0x7b,0xf4,0xea,0xa7}};
 constexpr UINT flashInterval=160;
 LRESULT CALLBACK profileEditProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 LRESULT CALLBACK ruleRenameProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 constexpr int IDC_PROFILE_MORE=206, PROFILE_FIRST=1000, PROFILE_LIMIT=60000;
-constexpr wchar_t appVersion[]=L"v0.1.109";
+constexpr wchar_t appVersion[]=L"v0.2";
 
 HWND screenCaptureHost{};
 bool printScreenHeld=false;
@@ -389,7 +392,7 @@ INT_PTR CALLBACK profileSettingsProc(HWND window,UINT message,WPARAM w,LPARAM l)
         return themeControlColor(message,w,l);
     auto* draft=reinterpret_cast<ProfileSettingsDraft*>(GetWindowLongPtrW(window,DWLP_USER));
     if(!draft)return FALSE;
-    if(message==WM_DISPLAYCHANGE||message==WM_DEVICECHANGE){readResolutionSelection(window,*draft);populateResolutionControls(window,*draft);return TRUE;}
+    if(message==WM_DISPLAYCHANGE||message==WM_DEVICECHANGE){invalidateDisplayCache();readResolutionSelection(window,*draft);populateResolutionControls(window,*draft);return TRUE;}
     if(message!=WM_COMMAND)return FALSE;
     switch(LOWORD(w)){
         case IDC_PROFILE_RESOLUTION_SWITCH:enableResolutionControls(window);return TRUE;
@@ -433,13 +436,14 @@ struct App {
     int settingsScroll=0,newRuleWidth=0;
     bool settingsGeometryReady=false,settingsLayingOut=false;
     HPOWERNOTIFY displayNotification{};
+    HDEVNOTIFY monitorDeviceNotification{};
     HHOOK screenCaptureHook{};
-    DWORD lastDisplayState=MAXDWORD;
+    displays::ConsoleDisplayPower displayPower;
     ULONGLONG lastProfileTrigger{},nextDisplayPoll{};
     displays::WakeWait displayWait;
     resolution::Tracker autoResolution;
-    ULONGLONG nextAutoResolutionPoll{};
     bool autoResolutionSleeping=false;
+    bool settleTimerArmed=false;
     recovery::TrayHealth trayHealth;bool trayMissing=false;
     size_t editingTab=SIZE_MAX; bool sizingColumns=false, closingProfileEdit=false;
     HINSTANCE inst{}; UINT taskbar{}; HICON icon{},lightIcon{},darkIcon{}; HANDLE mutex{}; HFONT ui{}, tabBold{}, ruleBold{};
@@ -491,6 +495,7 @@ struct App {
     ULONGLONG nextLiveRefresh=0;
     void refreshLiveRules(bool force=false){
         if(!list||!engine.config||committingRuleOrder)return;
+        if(!force&&(!h||!IsWindowVisible(h)||IsIconic(h)))return;
         auto now=GetTickCount64();if(!force&&now<nextLiveRefresh)return;nextLiveRefresh=now+160;
         std::set<size_t> next;
         std::unordered_map<size_t,HWND> windows;
@@ -749,11 +754,12 @@ struct App {
         trayMissing=!present;
     }
     void pollTray(){if(trayHealth.due(GetTickCount64()))tray(false);}
-    void toggle(){engine.enabled=!engine.enabled;autoResolution={};nextAutoResolutionPoll=0;if(!engine.enabled){engine.restoreStyles();engine.reset();}else {engine.reset();engine.execute(true);}save();tray(false);say(engine.enabled?tr(L"Window engine enabled"):tr(L"Window engine paused"));}
-    void show(){ShowWindow(h,IsIconic(h)?SW_RESTORE:appWindowShowMode(h,SW_SHOW));if(!pre::backgroundDesktopMovePending(h))SetForegroundWindow(h);invalidate();}
+    bool displayCurrentlyOff() const noexcept {return displayPower.last==0;}
+    void toggle(){engine.enabled=!engine.enabled;autoResolution={};nextDisplayPoll=0;disarmSettleTimer();if(!engine.enabled){engine.restoreStyles();engine.reset();}else {engine.reset();engine.execute(true);}save();tray(false);say(engine.enabled?tr(L"Window engine enabled"):tr(L"Window engine paused"));}
+    void show(){ShowWindow(h,IsIconic(h)?SW_RESTORE:appWindowShowMode(h,SW_SHOW));if(!pre::backgroundDesktopMovePending(h))SetForegroundWindow(h);refreshLiveRules(true);invalidate();}
     void hideMainWindow(){finishBodyColumnResize(false);cancelRuleDrag();finishProfileRename(true);ShowWindow(h,SW_HIDE);}
     void toggleMainWindow(){if(IsWindowVisible(h)&&!IsIconic(h))hideMainWindow();else show();}
-    void pauseRestore(){engine.enabled=false;autoResolution={};nextAutoResolutionPoll=0;engine.restoreStyles();save();tray(false);say(tr(L"Engine suspended; window styles restored."));}
+    void pauseRestore(){engine.enabled=false;autoResolution={};nextDisplayPoll=0;disarmSettleTimer();engine.restoreStyles();save();tray(false);say(tr(L"Engine suspended; window styles restored."));}
     bool displayEngineActive() const {
         return engine.config&&engine.enabled&&!readOnly&&num(engine.profile().options,"bGenEnabled",1);
     }
@@ -763,71 +769,129 @@ struct App {
     bool autoResolutionEnabled() const {
         return engine.config&&engine.enabled&&!readOnly&&std::any_of(c.profiles.begin(),c.profiles.end(),[](const Profile& p){return resolution::configured(p.options);});
     }
-    void signalAutoResolution(){if(autoResolutionEnabled()){autoResolution.signal(GetTickCount64());nextAutoResolutionPoll=0;}}
-    void wakeAutoResolution(){if(autoResolutionEnabled()){autoResolution.wake(GetTickCount64());nextAutoResolutionPoll=0;}}
-    void pollAutoResolution(){
-        const auto now=GetTickCount64();if(now<nextAutoResolutionPoll)return;
-        nextAutoResolutionPoll=now+(autoResolution.pending?250:1000);
-        if(!autoResolutionEnabled()){autoResolution={};return;}
-        if(autoResolutionSleeping||lastDisplayState==0)return;
-        const auto current=currentDisplayLayout();
-        if(autoResolution.prime(current))return;
-        autoResolution.observe(current,now);
-        // If any relevant profile requires all monitors, preserve the previous
-        // stable topology through transient disconnects (with the same timeout
-        // as the existing display-wake policy).
-        const bool waitAll=waitForDisplays()||std::any_of(c.profiles.begin(),c.profiles.end(),[](const Profile& p){return resolution::configured(p.options)&&num(p.options,"trigger.waitDisplays");});
-        if(!autoResolution.ready(now,waitAll))return;
-        if(engine.displayHold||engine.dispatching||!IsWindowEnabled(h))return;
-        const auto target=autoResolution.initialized?resolution::choose(c.profiles,engine.active,autoResolution.candidate,autoResolution.settled):c.profiles.size();
-        autoResolution.finish();
-        if(target>=c.profiles.size()||target==engine.active)return;
-        activate(target);
-        engine.beginDisplayRecovery();
-        engine.note(L"Profile switched after stable display resolution: "+wide(get(profile().options,"szGenName")));
-        runtime::log("profile-resolution-switch");
+    bool autoResolutionWaitAll() const {
+        return waitForDisplays()||std::any_of(c.profiles.begin(),c.profiles.end(),[](const Profile& p){return resolution::configured(p.options)&&num(p.options,"trigger.waitDisplays");});
     }
-    void beginDisplayWait(bool waking){
+    void disarmSettleTimer(){
+        if(settleTimerArmed&&h){KillTimer(h,DISPLAY_SETTLE_TIMER);settleTimerArmed=false;}
+    }
+    void scheduleDisplaySettleTimer(uint64_t now){
+        if(!h||quitting){disarmSettleTimer();return;}
+        uint64_t delay=UINT64_MAX;
+        if(displayWait.holding){
+            delay=std::min(delay,displayWait.remainingMs(now,waitForDisplays(),displayWait.effectiveTimeout()));
+        }
+        if(autoResolution.pending&&!autoResolutionSleeping&&!displayCurrentlyOff()){
+            const uint64_t autoMax=(displayWait.holding&&!displayWait.powerWake)?displays::hotChangeTimeoutMs:displays::timeoutMs;
+            delay=std::min(delay,autoResolution.remainingMs(now,autoResolutionWaitAll(),autoMax));
+        }
+        if(delay==UINT64_MAX){disarmSettleTimer();return;}
+        const UINT ms=static_cast<UINT>(std::clamp<uint64_t>(delay,10,1000));
+        if(SetTimer(h,DISPLAY_SETTLE_TIMER,ms,nullptr))settleTimerArmed=true;
+    }
+    void signalAutoResolution(){if(autoResolutionEnabled()){autoResolution.signal(GetTickCount64());nextDisplayPoll=0;}}
+    void wakeAutoResolution(){if(autoResolutionEnabled()){autoResolution.wake(GetTickCount64());nextDisplayPoll=0;}}
+    void beginDisplayWait(bool waking,bool fromPower=true){
         if(!waitForDisplays()&&!engine.displayHold)return;
         const auto now=GetTickCount64();
         if(displayWait.settled.empty())displayWait.observe(currentDisplayLayout(),now);
-        displayWait.begin(now,waking);
+        displayWait.begin(now,waking,fromPower);
         if(!engine.displayHold){engine.displayRecovery.cancel();engine.moveEnded.clear();engine.displayHold=true;engine.note(L"Waiting for displays to return and stabilize");publishPrePlacement(engine);}
         nextDisplayPoll=0;
+        scheduleDisplaySettleTimer(now);
     }
-    void signalDisplayChange(const displays::Layout& current,uint64_t now){
+    void signalDisplayChange(const displays::Layout& current,uint64_t now,bool fromPower=false){
         const bool wait=waitForDisplays(),reapply=reapplyOnDisplayChange();
         if(!wait&&!reapply&&!engine.displayHold)return;
         const bool missing=!displayWait.settled.empty()&&!displays::includes(current,displayWait.settled);
-        if(reapply||engine.displayHold||(wait&&(lastDisplayState==0||missing))){
-            displayWait.begin(now,!wait||lastDisplayState!=0);
+        if(reapply||engine.displayHold||(wait&&(displayCurrentlyOff()||missing))){
+            displayWait.begin(now,!wait||!displayCurrentlyOff(),fromPower||displayPower.wasOff);
             displayWait.signal(now);displayWait.requested|=reapply;
             if(!engine.displayHold){engine.displayRecovery.cancel();engine.moveEnded.clear();engine.displayHold=true;runtime::log("display-layout-changed");engine.note(L"Display layout changed; waiting for stable geometry");publishPrePlacement(engine);}
             nextDisplayPoll=0;
         }
         displayWait.observe(current,now);
+        scheduleDisplaySettleTimer(now);
     }
-    void pollDisplayWait(){
-        const auto now=GetTickCount64();if(now<nextDisplayPoll)return;
-        nextDisplayPoll=now+(displayWait.holding?250:1000);
+    void pollDisplays(bool forceRead=false){
+        const auto now=GetTickCount64();
+        const bool monitor=monitorDisplays()||engine.displayHold;
+        const bool autoRes=autoResolutionEnabled();
+        if(!monitor&&!autoRes){
+            if(engine.displayHold){displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;engine.moveEnded.clear();publishPrePlacement(engine);engine.wake();}
+            displayWait={};autoResolution={};disarmSettleTimer();return;
+        }
+        if(!forceRead&&!displayWait.holding&&!autoResolution.pending&&now<nextDisplayPoll)return;
+        nextDisplayPoll=now+1000;
+        const auto current=currentDisplayLayout(forceRead);
+        if(autoRes){
+            if(!autoResolutionSleeping&&!displayCurrentlyOff()){
+                if(!autoResolution.prime(current))autoResolution.observe(current,now);
+            }
+        }else autoResolution={};
+
         if(!monitorDisplays()){
             if(engine.displayHold){displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;engine.moveEnded.clear();publishPrePlacement(engine);engine.wake();}
-            displayWait={};return;
+            displayWait={};
+        }else{
+            // Catch secondary monitor changes and missed broadcasts as well as
+            // WM_DISPLAYCHANGE. Never replace a settled layout with an empty query.
+            if(!displayWait.holding&&!current.empty()&&!displayWait.settled.empty()&&current!=displayWait.candidate&&(reapplyOnDisplayChange()||(waitForDisplays()&&!displays::includes(current,displayWait.settled))))
+                signalDisplayChange(current,now,false);
+            else displayWait.observe(current,now);
         }
-        const auto current=currentDisplayLayout();
-        // Catch secondary monitor changes and missed broadcasts as well as
-        // WM_DISPLAYCHANGE. Never replace a settled layout with an empty query.
-        if(!displayWait.holding&&!current.empty()&&!displayWait.settled.empty()&&current!=displayWait.candidate&&(reapplyOnDisplayChange()||(waitForDisplays()&&!displays::includes(current,displayWait.settled))))signalDisplayChange(current,now);
-        else displayWait.observe(current,now);
-        if(!displayWait.ready(now,waitForDisplays()))return;
-        const bool timeout=waitForDisplays()&&displayWait.timedOut(now),reapply=displayWait.requested,full=engine.displayExecutePending;
-        if(engine.dispatching)return;
-        displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;engine.moveEnded.clear();
-        runtime::log(timeout?"display-wait-timeout":"display-layout-stable");
-        engine.note(timeout?L"Display wait timed out; unavailable explicit destinations remain deferred":L"Display layout stabilized");
-        if(full){lastProfileTrigger=now;engine.execute(true);}
-        if(reapply||full){engine.beginDisplayRecovery();refreshLiveRules(true);}
-        else{publishPrePlacement(engine);engine.wake();}
+
+        const bool waitAll=autoResolutionWaitAll();
+        const uint64_t holdMax=displayWait.effectiveTimeout();
+        const uint64_t autoMax=(displayWait.holding&&!displayWait.powerWake)?displays::hotChangeTimeoutMs:displays::timeoutMs;
+        const bool canAutoEval=autoRes&&!autoResolutionSleeping&&!displayCurrentlyOff();
+        const bool pendingProfileSwitch=canAutoEval&&autoResolution.wouldSwitch(c.profiles,engine.active);
+
+        if(displayWait.holding&&displayWait.ready(now,waitForDisplays(),holdMax)){
+            // Avoid applying the old profile first when a resolution-triggered
+            // profile switch is about to settle on the same topology change.
+            if(pendingProfileSwitch&&!autoResolution.ready(now,waitAll,autoMax)&&IsWindowEnabled(h)){
+                scheduleDisplaySettleTimer(now);
+                return;
+            }
+            if(engine.dispatching){scheduleDisplaySettleTimer(now);return;}
+            const bool timeout=waitForDisplays()&&displayWait.timedOut(now,holdMax),reapply=displayWait.requested,full=engine.displayExecutePending;
+            displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;engine.moveEnded.clear();engine.nextDisplayRetry=0;
+            runtime::log(timeout?"display-wait-timeout":"display-layout-stable");
+            engine.note(timeout?L"Display wait timed out; unavailable explicit destinations remain deferred":L"Display layout stabilized");
+            if(canAutoEval&&autoResolution.ready(now,waitAll,autoMax)&&IsWindowEnabled(h)){
+                const auto target=autoResolution.initialized?resolution::choose(c.profiles,engine.active,autoResolution.candidate,autoResolution.settled):c.profiles.size();
+                autoResolution.finish();
+                if(target<c.profiles.size()&&target!=engine.active){
+                    lastProfileTrigger=now;
+                    activate(target,true);
+                    engine.beginDisplayRecovery(true);
+                    refreshLiveRules(true);
+                    engine.note(L"Profile switched after stable display resolution: "+wide(get(profile().options,"szGenName")));
+                    runtime::log("profile-resolution-switch");
+                    scheduleDisplaySettleTimer(now);
+                    return;
+                }
+            }
+            if(full){lastProfileTrigger=now;engine.execute(true);}
+            if(reapply||full){engine.beginDisplayRecovery(full);refreshLiveRules(true);}
+            else{publishPrePlacement(engine);engine.wake();}
+        }
+
+        if(!engine.displayHold&&canAutoEval&&autoResolution.ready(now,waitAll,autoMax)){
+            if(!engine.dispatching&&IsWindowEnabled(h)){
+                const auto target=autoResolution.initialized?resolution::choose(c.profiles,engine.active,autoResolution.candidate,autoResolution.settled):c.profiles.size();
+                autoResolution.finish();
+                if(target<c.profiles.size()&&target!=engine.active){
+                    activate(target,true);
+                    engine.beginDisplayRecovery(true);
+                    refreshLiveRules(true);
+                    engine.note(L"Profile switched after stable display resolution: "+wide(get(profile().options,"szGenName")));
+                    runtime::log("profile-resolution-switch");
+                }
+            }
+        }
+        scheduleDisplaySettleTimer(now);
     }
     void runProfileTrigger(const char* setting,const wchar_t* reason){
         if(!engine.config||!engine.enabled||readOnly||!num(profile().options,"bGenEnabled",1)||!num(profile().options,setting))return;
@@ -840,7 +904,7 @@ struct App {
         refreshLiveRules(true);
     }
     bool permitted(){if(!readOnly)return true;say(tr(L"Read-only recovery mode: original configuration protected."));return false;}
-    void activate(size_t n){if(n>=c.profiles.size())return;pendingCategorySelection=0;cancelRuleDrag();clearRuleFlashes();cancelRename();if(searchEdit)SetWindowTextW(searchEdit,L"");renderedProfile=SIZE_MAX;engine.switchProfile(n);if(engine.displayHold&&!monitorDisplays()){displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;}if(!engine.displayHold&&monitorDisplays()){displayWait={};displayWait.observe(currentDisplayLayout(),GetTickCount64());if(lastDisplayState==0)beginDisplayWait(false);}engine.execute(true);sel=-1;save();invalidate();say(tr(L"Active profile: ")+wide(get(profile().options,"szGenName")));}
+    void activate(size_t n,bool asyncSave=false){if(n>=c.profiles.size())return;pendingCategorySelection=0;cancelRuleDrag();clearRuleFlashes();cancelRename();if(searchEdit)SetWindowTextW(searchEdit,L"");renderedProfile=SIZE_MAX;engine.switchProfile(n);if(engine.displayHold&&!monitorDisplays()){displayWait.finish();engine.displayHold=false;engine.displayExecutePending=false;}if(!engine.displayHold&&monitorDisplays()){displayWait={};displayWait.observe(currentDisplayLayout(),GetTickCount64());if(displayCurrentlyOff())beginDisplayWait(false,true);}engine.execute(true);sel=-1;if(asyncSave){syncRuleIcons();if(!readOnly)engine.persistAsync();}else save();invalidate();say(tr(L"Active profile: ")+wide(get(profile().options,"szGenName")));}
 
     void addProfile(HWND parent){
         if(!permitted())return;
@@ -898,7 +962,7 @@ struct App {
         if(DialogBoxParamW(inst,MAKEINTRESOURCEW(IDD_PROFILE_SETTINGS),h,profileSettingsProc,reinterpret_cast<LPARAM>(&draft))!=IDOK)return;
         if(c.profiles.size()!=count||get(c.profiles[index].options,"szGenName")!=name)return;
         for(auto& [key,value]:draft.options)if(key.starts_with("trigger.")||key.starts_with("default."))c.profiles[index].options[key]=std::move(value);
-        save();nextAutoResolutionPoll=0;if(autoResolutionEnabled()&&!autoResolution.initialized&&!autoResolutionSleeping&&lastDisplayState!=0)autoResolution.prime(currentDisplayLayout());if(index==engine.active){if(monitorDisplays()&&!engine.displayHold){displayWait={};displayWait.observe(currentDisplayLayout(),GetTickCount64());if(lastDisplayState==0)beginDisplayWait(false);}nextDisplayPoll=0;pollDisplayWait();}say(tr(L"Profile settings saved."));
+        save();nextDisplayPoll=0;if(autoResolutionEnabled()&&!autoResolution.initialized&&!autoResolutionSleeping&&!displayCurrentlyOff())autoResolution.prime(currentDisplayLayout());if(index==engine.active){if(monitorDisplays()&&!engine.displayHold){displayWait={};displayWait.observe(currentDisplayLayout(),GetTickCount64());if(displayCurrentlyOff())beginDisplayWait(false,true);}nextDisplayPoll=0;pollDisplays(false);}say(tr(L"Profile settings saved."));
     }
     void profileContext(POINT pt){
         size_t idx=engine.active;
@@ -958,7 +1022,7 @@ struct App {
         if(!permitted()||i>=profile().rules.size())return;
         cancelRuleDrag();
         auto f=profile().rules[i];const auto active=engine.active;
-        if(editRuleDialog(h,f,RuleEditorMode::Edit,profile())&&engine.active==active&&i<profile().rules.size()){ auto missing=unsupported(f); profile().rules[i]=std::move(f); engine.reset(); engine.execute(true); save(); if(!missing.empty())say(tr(L"Rule saved; unsupported options remain inactive: ")+wide(missing)); else say(tr(L"Rule saved.")); }
+        if(editRuleDialog(h,f,RuleEditorMode::Edit,profile(),i)&&engine.active==active&&i<profile().rules.size()){ auto missing=unsupported(f); profile().rules[i]=std::move(f); engine.reset(); engine.execute(true); save(); if(!missing.empty())say(tr(L"Rule saved; unsupported options remain inactive: ")+wide(missing)); else say(tr(L"Rule saved.")); }
     }
     bool categoryMemberAt(int row) const {
         return renderedProfile==engine.active&&row>=0&&static_cast<size_t>(row)<renderedRows.size()&&!renderedRows[row].folder&&renderedRows[row].category!=0;
@@ -1032,12 +1096,11 @@ struct App {
            tracked->second.rule<rules.size()){
             rule=rules.begin()+tracked->second.rule;
         }else{
-            rule=std::find_if(rules.begin(),rules.end(),[&](const Fields& candidate){
-                if(num(candidate,"mwmEnabled",1))return matches(candidate,window);
-                auto enabled=candidate;
-                enabled["mwmEnabled"]="1";
-                return matches(enabled,window);
-            });
+            for(const auto& ranked:engine.matchOrder){
+                if(ranked.index>=rules.size())continue;
+                const auto& candidate=rules[ranked.index];
+                if(canRunRule(candidate)&&matches(candidate,window)){rule=rules.begin()+ranked.index;break;}
+            }
         }
         if(rule==rules.end()){addRule(&window);return;}
 
@@ -3079,6 +3142,13 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
             app.updateScreenCaptureHook();
             WTSRegisterSessionNotification(h,NOTIFY_FOR_THIS_SESSION);
             app.displayNotification=RegisterPowerSettingNotification(h,&GUID_CONSOLE_DISPLAY_STATE,DEVICE_NOTIFY_WINDOW_HANDLE);
+            {
+                DEV_BROADCAST_DEVICEINTERFACE_W monitorFilter{};
+                monitorFilter.dbcc_size=sizeof monitorFilter;
+                monitorFilter.dbcc_devicetype=DBT_DEVTYP_DEVICEINTERFACE;
+                monitorFilter.dbcc_classguid=monitorDeviceInterfaceGuid;
+                app.monitorDeviceNotification=RegisterDeviceNotificationW(h,&monitorFilter,DEVICE_NOTIFY_WINDOW_HANDLE);
+            }
             if(!app.registerOpenHotkey(app.openModifiers(),app.openKey()))app.engine.note(tr(L"Main window hotkey unavailable."));
             for(auto [id,key]:{std::pair<int,int>{HK_CAPTURE,'C'},{HK_RESTORE,'R'},{HK_PAUSE,'P'}}) if(!RegisterHotKey(h,id,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,key)) app.engine.note(tr(L"Global hotkey unavailable: ")+std::wstring(1,(wchar_t)key));
             if(!app.readOnly) app.save();
@@ -3137,8 +3207,28 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         case WM_SIZE:if(w!=SIZE_MINIMIZED)app.layoutChildControls();return 0;
         case WM_EXITSIZEMOVE:app.layoutChildControls();app.invalidateRuleBody();return 0;
         case WM_GETMINMAXINFO:{auto p=(MINMAXINFO*)l;p->ptMinTrackSize={LONG(480*app.scale),LONG(300*app.scale)};return 0;}
-        case WM_DPICHANGED:{app.finishBodyColumnResize(false);app.cancelRuleDrag();publishPrePlacement(app.engine);app.scale=HIWORD(w)/96.f;app.updateFonts(HIWORD(w));auto r=(RECT*)l;SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);app.layoutChildControls();return 0;}
-        case WM_SETTINGCHANGE:app.updateScreenCaptureHook();publishPrePlacement(app.engine);app.updateFonts(GetDpiForWindow(h));app.layoutChildControls();[[fallthrough]];
+        case WM_DPICHANGED:{invalidateDisplayCache();app.finishBodyColumnResize(false);app.cancelRuleDrag();publishPrePlacement(app.engine);app.scale=HIWORD(w)/96.f;app.updateFonts(HIWORD(w));auto r=(RECT*)l;SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);app.layoutChildControls();return 0;}
+        case WM_SETTINGCHANGE:{
+            if(w==SPI_SETWORKAREA){
+                invalidateDisplayCache();
+                app.engine.nextDisplayRetry=0;
+                app.pollDisplays(true);
+                if(!app.engine.displayHold){publishPrePlacement(app.engine);app.engine.wake();}
+                return 0;
+            }
+            app.updateScreenCaptureHook();
+            const wchar_t* area=reinterpret_cast<const wchar_t*>(l);
+            const bool metricsOrDpi=(w==SPI_SETNONCLIENTMETRICS||w==SPI_SETICONTITLELOGFONT||w==SPI_SETHIGHCONTRAST||w==SPI_SETLOGICALDPIOVERRIDE);
+            const bool themeChanged=!area||!wcscmp(area,L"ImmersiveColorSet")||!wcscmp(area,L"WindowsThemeElement")||!wcscmp(area,L"Policy");
+            if(metricsOrDpi){
+                invalidateDisplayCache();
+                publishPrePlacement(app.engine);
+                app.updateFonts(GetDpiForWindow(h));
+                app.layoutChildControls();
+            }
+            if(metricsOrDpi||themeChanged){app.theme();app.tray(false);}
+            return 0;
+        }
         case WM_SYSCOLORCHANGE:case WM_THEMECHANGED:case WM_DWMCOLORIZATIONCOLORCHANGED:app.theme();app.tray(false);return 0;
         case WM_KEYDOWN:if(w==VK_ESCAPE){if(app.finishBodyColumnResize(false)||app.cancelRuleDrag()||cancelWindowTargetDrag(app.newRuleBtn))return 0;if(ListView_GetEditControl(app.list)){app.cancelRename();return 0;}ShowWindow(h,SW_HIDE);return 0;}if(w==VK_F5){app.invalidate();return 0;}break;
         case ENGINE_DISPATCH: app.engine.tick();app.refreshLiveRules(); return 0;
@@ -3146,26 +3236,39 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
             if(w==RULE_DRAG_TIMER){app.animateRuleDrag();return 0;}
             if(w==RULE_FLASH_TIMER){app.advanceRuleFlashes();return 0;}
             if(w==TRAY_HEALTH_TIMER){app.pollTray();return 0;}
-            if(w==1){ app.pollTray();app.pollDisplayWait();app.pollAutoResolution();app.engine.tick();app.refreshLiveRules(); }
+            if(w==DISPLAY_SETTLE_TIMER){app.pollDisplays(true);return 0;}
+            if(w==1){ app.pollDisplays(false);app.engine.tick();app.refreshLiveRules(); }
             return 0;
         case WM_HOTKEY:{ auto f=GetForegroundWindow(); switch(w){ case HK_OPEN: app.show(); break; case HK_CAPTURE: if(app.permitted())app.engine.remember(f); break; case HK_RESTORE: app.pauseRestore(); break; case HK_PAUSE: app.toggle(); break; } app.invalidate(); return 0; }
+        case WM_DEVICECHANGE:
+            if(w==DBT_DEVICEARRIVAL||w==DBT_DEVICEREMOVECOMPLETE||w==DBT_DEVNODES_CHANGED){
+                invalidateDisplayCache();
+                app.engine.nextDisplayRetry=0;
+                app.pollDisplays(true);
+                if(!app.engine.displayHold&&!app.engine.displayWaiting.empty())app.engine.wake();
+            }
+            return TRUE;
         case WM_DISPLAYCHANGE:
+            invalidateDisplayCache();
+            app.engine.nextDisplayRetry=0;
             app.signalAutoResolution();
-            if(app.monitorDisplays()||app.engine.displayHold)app.signalDisplayChange(currentDisplayLayout(),GetTickCount64());
-            publishPrePlacement(app.engine);return 0;
+            if(app.monitorDisplays()||app.engine.displayHold)
+                app.signalDisplayChange(currentDisplayLayout(true),GetTickCount64(),app.displayPower.wasOff||app.autoResolutionSleeping);
+            else{publishPrePlacement(app.engine);app.engine.wake();}
+            app.pollDisplays(false);
+            return 0;
         case WM_POWERBROADCAST:
-            if(w==PBT_APMSUSPEND){app.autoResolutionSleeping=true;app.beginDisplayWait(false);if(app.displayWait.holding)app.displayWait.awake=false;}
-            if(w==PBT_APMRESUMEAUTOMATIC){app.autoResolutionSleeping=false;app.wakeAutoResolution();app.beginDisplayWait(true);app.runProfileTrigger("trigger.resume",tr(L"resuming from sleep"));}
-            if(w==PBT_APMRESUMESUSPEND){app.autoResolutionSleeping=false;app.wakeAutoResolution();if(app.engine.displayHold)app.beginDisplayWait(true);}
+            if(w==PBT_APMSUSPEND){app.autoResolutionSleeping=true;app.beginDisplayWait(false,true);if(app.displayWait.holding)app.displayWait.awake=false;}
+            if(w==PBT_APMRESUMEAUTOMATIC){invalidateDisplayCache();app.engine.nextDisplayRetry=0;app.autoResolutionSleeping=false;app.wakeAutoResolution();app.beginDisplayWait(true,true);app.runProfileTrigger("trigger.resume",tr(L"resuming from sleep"));app.pollDisplays(true);}
+            if(w==PBT_APMRESUMESUSPEND){invalidateDisplayCache();app.autoResolutionSleeping=false;app.wakeAutoResolution();if(app.engine.displayHold)app.beginDisplayWait(true,true);app.pollDisplays(true);}
             if(w==PBT_POWERSETTINGCHANGE&&l){
                 const auto& power=*reinterpret_cast<const POWERBROADCAST_SETTING*>(l);
                 DWORD displayState=0;
                 if(IsEqualGUID(power.PowerSetting,GUID_CONSOLE_DISPLAY_STATE)&&power.DataLength==sizeof displayState){
                     std::memcpy(&displayState,power.Data,sizeof displayState);
-                    const auto previous=app.lastDisplayState;
-                    app.lastDisplayState=displayState;
-                    if(displayState==0){app.beginDisplayWait(false);if(app.displayWait.holding)app.displayWait.awake=false;}
-                    if(displayState==1&&previous!=1&&(previous!=MAXDWORD||app.engine.displayHold)){app.wakeAutoResolution();app.beginDisplayWait(true);app.runProfileTrigger("trigger.displayOn",tr(L"the display waking up"));}
+                    const auto action=app.displayPower.observe(displayState,app.engine.displayHold);
+                    if(action.turnedOff){app.beginDisplayWait(false,true);if(app.displayWait.holding)app.displayWait.awake=false;}
+                    if(action.wokeFromOff){invalidateDisplayCache();app.engine.nextDisplayRetry=0;app.wakeAutoResolution();app.beginDisplayWait(true,true);app.runProfileTrigger("trigger.displayOn",tr(L"the display waking up"));app.pollDisplays(true);}
                 }
             }
             return TRUE;
@@ -3186,6 +3289,7 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
         case WM_ENDSESSION: if(w){runtime::intentionalExit();app.engine.restoreStyles();}return 0;
         case WM_DESTROY:
             KillTimer(h,TRAY_HEALTH_TIMER);
+            app.disarmSettleTimer();
             app.prepareExit();
             if(app.settings)DestroyWindow(app.settings);
             app.finishProfileRename(false);
@@ -3193,13 +3297,14 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){
             if(app.engine.config&&!app.readOnly)app.save();
             { NOTIFYICONDATAW n{}; n.cbSize=sizeof n; n.hWnd=h; n.uID=1; Shell_NotifyIconW(NIM_DELETE,&n); }
             for(int i=1;i<=5;i++)UnregisterHotKey(h,i); WTSUnRegisterSessionNotification(h);
+            if(app.monitorDeviceNotification)UnregisterDeviceNotification(app.monitorDeviceNotification);
             if(app.displayNotification)UnregisterPowerSettingNotification(app.displayNotification);
             if(app.icon)DestroyIcon(app.icon); if(app.lightIcon)DestroyIcon(app.lightIcon); if(app.darkIcon)DestroyIcon(app.darkIcon); if(app.ui)DeleteObject(app.ui); if(app.tabBold)DeleteObject(app.tabBold);if(app.ruleBold)DeleteObject(app.ruleBold);
             
             PostQuitMessage(0); return 0;
         }
     } catch(const std::exception& e){
-        if(m==ENGINE_DISPATCH||m==WM_TIMER||m==WM_DISPLAYCHANGE||m==WM_POWERBROADCAST||m==app.taskbar){
+        if(m==ENGINE_DISPATCH||m==WM_TIMER||m==WM_DISPLAYCHANGE||m==WM_DEVICECHANGE||m==WM_POWERBROADCAST||m==app.taskbar){
             runtime::log("background-handler-exception",m);try{app.engine.note(L"Background handler failed: "+wide(e.what()));}catch(...){}return 0;
         }
         if(m==WM_CREATE){runtime::log("main-window-create-exception");return -1;}
@@ -3259,12 +3364,15 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR,int show){
     if(elevated())ChangeWindowMessageFilterEx(h,INSTANCE,MSGFLT_ALLOW,nullptr);
     // A scheduled sign-in launch is also an application startup. Reapply at
     // most once, retaining the existing sign-in diagnostic when both are set.
-    if(app.reapplyOnDisplayChange()){app.beginDisplayWait(true);app.signalDisplayChange(currentDisplayLayout(),GetTickCount64());}
+    // Do not freeze a normal interactive launch in displayHold when monitors are already stable.
+    if(logon&&app.reapplyOnDisplayChange()){app.beginDisplayWait(true,true);app.signalDisplayChange(currentDisplayLayout(true),GetTickCount64(),true);}
+    const bool ranStartupTrigger=(logon&&num(app.profile().options,"trigger.logon"))||num(app.profile().options,"trigger.appStart");
     if(logon&&num(app.profile().options,"trigger.logon"))
         app.runProfileTrigger("trigger.logon",tr(L"sign-in"));
     else
         app.runProfileTrigger("trigger.appStart",tr(L"application startup"));
-    if(!app.reapplyOnDisplayChange()&&(recovering||num(app.profile().options,"trigger.appStart")))app.engine.beginDisplayRecovery();
+    if(!app.engine.displayHold&&(recovering||ranStartupTrigger||(!logon&&app.reapplyOnDisplayChange())))
+        app.engine.beginDisplayRecovery(ranStartupTrigger);
     if(!logon&&!recovering){ShowWindow(h,appWindowShowMode(h,show));UpdateWindow(h);}
     MSG msg{}; int messageResult{}; while((messageResult=GetMessageW(&msg,nullptr,0,0))>0){ if(app.settings&&IsDialogMessageW(app.settings,&msg))continue; if(msg.message==WM_KEYDOWN&&GetAncestor(msg.hwnd,GA_ROOT)==h&&!ListView_GetEditControl(app.list)&&msg.hwnd!=app.profileEdit){if(msg.wParam==VK_TAB&&IsDialogMessageW(h,&msg))continue;if(msg.wParam==VK_ESCAPE||msg.wParam==VK_F5){SendMessageW(h,WM_KEYDOWN,msg.wParam,msg.lParam);continue;}} TranslateMessage(&msg); DispatchMessageW(&msg); }
     if(messageResult<0)runtime::log("message-loop-failed",GetLastError());

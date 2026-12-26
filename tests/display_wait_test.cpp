@@ -39,5 +39,27 @@ int main(){
  assert(!num(restored.profiles[1].options,"trigger.waitDisplays"));
  assert(get(restored.profiles[0].rules[0],"mwmDisplay")==b.id);
  assert(get(newRuleFields(restored.profiles[0].options),"mwmDisplay")==b.id);
+ // Dimmed display transitions (1 -> 2 -> 1) must not trigger wake holds,
+ // while real power-off transitions (0 -> 1 and 0 -> 2 -> 1) must wake.
+ ConsoleDisplayPower power;
+ assert((power.observe(1,false)==ConsoleDisplayAction{false,false}));
+ assert((power.observe(2,false)==ConsoleDisplayAction{false,false}));
+ assert((power.observe(1,false)==ConsoleDisplayAction{false,false}));
+ assert((power.observe(0,false)==ConsoleDisplayAction{true,false}));
+ assert((power.observe(1,false)==ConsoleDisplayAction{false,true}));
+ assert((power.observe(0,false)==ConsoleDisplayAction{true,false}));
+ assert((power.observe(2,false)==ConsoleDisplayAction{false,false}));
+ assert((power.observe(1,false)==ConsoleDisplayAction{false,true}));
+ ConsoleDisplayPower bootHold;
+ assert((bootHold.observe(1,true)==ConsoleDisplayAction{false,true}));
+ // Hot-unplug while awake uses bounded hotChangeTimeoutMs rather than 30s sleep timeout.
+ WakeWait hotWait;hotWait.observe(both,1000);hotWait.observe(both,2500);
+ hotWait.begin(3000,true,false);hotWait.observe(one,3000);
+ assert(hotWait.effectiveTimeout()==hotChangeTimeoutMs);
+ assert(!hotWait.ready(7499,true,hotWait.effectiveTimeout()));
+ assert(hotWait.ready(7500,true,hotWait.effectiveTimeout()));
+ assert(hotWait.remainingMs(3500,false,hotWait.effectiveTimeout())==700);
+ assert(hotWait.remainingMs(4200,false,hotWait.effectiveTimeout())==0);
+ hotWait.finish();
  std::cout<<"Display wake and targeting regression checks passed\n";
 }
