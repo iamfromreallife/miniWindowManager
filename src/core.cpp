@@ -257,10 +257,58 @@ bool compareText(int mode,bool negate,const std::wstring& value,const std::wstri
  if(needle.find(L"||")!=std::wstring::npos||needle.find(L",,")!=std::wstring::npos)scratch.resize(needle.size());
  return matching::expression(mode,negate,needle,scratch.data(),scratch.size(),literal);
 }
-static std::string quote(const std::string& s){std::string r="\"";const char* h="0123456789abcdef";for(unsigned char c:s){if(c=='"'||c=='\\'){r+='\\';r+=(char)c;}else if(c<32){r+="\\u00";r+=h[c>>4];r+=h[c&15];}else r+=(char)c;}return r+'"';}
-static std::string obj(const Fields& f,int depth){std::string r="{";bool first=true;for(auto& [k,v]:f){if(!first)r+=',';first=false;r+='\n';r+=std::string(depth+2,' ')+quote(k)+": "+quote(v);}if(!first)r+='\n'+std::string(depth,' ');return r+'}';}
-static std::string arr(const std::vector<Fields>& a){std::string r="[";for(size_t i=0;i<a.size();i++){if(i)r+=',';r+="\n      "+obj(a[i],6);}if(!a.empty())r+="\n    ";return r+']';}
-std::string encode(const Config& c){std::string r="{\n  \"schemaVersion\": \"1\",\n  \"options\": "+obj(c.options,2)+",\n  \"profiles\": [";for(size_t i=0;i<c.profiles.size();i++){auto& p=c.profiles[i];if(i)r+=',';r+="\n    {\n    \"options\": "+obj(p.options,4)+",\n    \"rules\": "+arr(p.rules)+",\n    \"templates\": "+arr(p.templates)+",\n    \"extra\": "+obj(p.extra,4)+"\n    }";}return r+"\n  ]\n}\n";}
+// Append directly to the writer's buffer. Preserve the existing byte format,
+// including lower-case control escapes and indentation of empty collections.
+static void appendQuoted(std::string& out,std::string_view text){
+ constexpr char hex[]="0123456789abcdef";
+ out+='"';
+ size_t start=0;
+ for(size_t i=0;i<text.size();++i){
+  const auto c=static_cast<unsigned char>(text[i]);
+  if(c>=32&&c!='"'&&c!='\\')continue;
+  out.append(text.substr(start,i-start));
+  if(c<32){out+="\\u00";out+=hex[c>>4];out+=hex[c&15];}
+  else{out+='\\';out+=text[i];}
+  start=i+1;
+ }
+ out.append(text.substr(start));out+='"';
+}
+static void appendObject(std::string& out,const Fields& fields,size_t depth){
+ out+='{';
+ bool first=true;
+ for(const auto& [key,value]:fields){
+  if(!first)out+=',';
+  first=false;
+  out+='\n';out.append(depth+2,' ');
+  appendQuoted(out,key);out+=": ";appendQuoted(out,value);
+ }
+ if(!fields.empty()){out+='\n';out.append(depth,' ');}
+ out+='}';
+}
+static void appendArray(std::string& out,const std::vector<Fields>& records){
+ out+='[';
+ for(size_t i=0;i<records.size();++i){
+  if(i)out+=',';
+  out+="\n      ";appendObject(out,records[i],6);
+ }
+ if(!records.empty())out+="\n    ";
+ out+=']';
+}
+std::string encode(const Config& c){
+ std::string out;
+ out.reserve(4096);
+ out="{\n  \"schemaVersion\": \"1\",\n  \"options\": ";
+ appendObject(out,c.options,2);out+=",\n  \"profiles\": [";
+ for(size_t i=0;i<c.profiles.size();++i){
+  const auto& p=c.profiles[i];
+  if(i)out+=',';
+  out+="\n    {\n    \"options\": ";appendObject(out,p.options,4);
+  out+=",\n    \"rules\": ";appendArray(out,p.rules);
+  out+=",\n    \"templates\": ";appendArray(out,p.templates);
+  out+=",\n    \"extra\": ";appendObject(out,p.extra,4);out+="\n    }";
+ }
+ out+="\n  ]\n}\n";return out;
+}
 struct J {char type=0;std::string s;std::map<std::string,J> o;std::vector<J> a;};
 struct Parser{const std::string& s;size_t p=0;void ws(){while(p<s.size()&&std::isspace((unsigned char)s[p]))p++;}char peek(){ws();return p<s.size()?s[p]:0;}bool take(char c){if(peek()==c){p++;return true;}return false;}void eat(char c){req(take(c),"Invalid JSON punctuation");}uint32_t hex(){uint32_t x=0;for(int i=0;i<4;i++){req(p<s.size(),"Truncated escape");char c=s[p++];int v=c>='0'&&c<='9'?c-'0':c>='a'&&c<='f'?c-'a'+10:c>='A'&&c<='F'?c-'A'+10:-1;req(v>=0,"Invalid escape");x=x*16+v;}return x;}std::string str(){eat('"');std::string r;while(p<s.size()){unsigned char c=s[p++];if(c=='"')return r;req(c>=32,"Control in JSON string");if(c!='\\'){r+=(char)c;continue;}req(p<s.size(),"Truncated escape");c=s[p++];switch(c){case '"':case '\\':case '/':r+=(char)c;break;case 'n':r+='\n';break;case 'r':r+='\r';break;case 't':r+='\t';break;case 'b':r+='\b';break;case 'f':r+='\f';break;case 'u':{auto x=hex();if(x>=0xd800&&x<=0xdbff){req(p+2<=s.size()&&s[p]=='\\'&&s[p+1]=='u',"Bad surrogate");p+=2;auto y=hex();req(y>=0xdc00&&y<=0xdfff,"Bad surrogate");x=0x10000+((x-0xd800)<<10)+(y-0xdc00);}req(!(x>=0xdc00&&x<=0xdfff),"Bad surrogate");r+=utf8(x);break;}default:throw std::runtime_error("Invalid JSON escape");}}throw std::runtime_error("Unclosed JSON string");}J val(int d=0){req(d<32,"JSON nesting limit");J j;j.type=peek();if(j.type=='"')j.s=str();else if(take('{')){if(!take('}')){do{auto k=str();eat(':');req(j.o.emplace(k,val(d+1)).second,"Duplicate JSON key");}while(take(','));eat('}');}}else if(take('[')){if(!take(']')){do{j.a.push_back(val(d+1));req(j.a.size()<100000,"JSON array limit");}while(take(','));eat(']');}}else throw std::runtime_error("Unsupported JSON value; settings use strings");return j;}};
 static const J& member(const J& j,const char* k){req(j.type=='{',"Expected JSON object");auto i=j.o.find(k);req(i!=j.o.end(),"Missing settings member");return i->second;}

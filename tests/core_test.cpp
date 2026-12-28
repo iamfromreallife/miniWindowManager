@@ -6,6 +6,21 @@
 #include <iostream>
 #include <cassert>
 int main(){using namespace mwm;
+{
+ Config escaped;
+ escaped.options["a\""]=std::string("\0\n\t\\",4);
+ escaped.options["b"]="ação";
+ assert(encode(escaped)==R"json({
+  "schemaVersion": "1",
+  "options": {
+    "a\"": "\u0000\u000a\u0009\\",
+    "b": "ação"
+  },
+  "profiles": [
+  ]
+}
+)json");
+}
 using namespace mwm::startup;
 static_assert(unmanagedExecutable(L"WizTree.exe"));
 static_assert(unmanagedExecutable(L"WIZTREE64.EXE"));

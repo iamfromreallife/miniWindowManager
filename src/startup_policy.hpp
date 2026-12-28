@@ -73,6 +73,14 @@ constexpr bool allowVisibleCorrection(bool previouslyMatched,bool lateCaption,
 }
 // Explorer can restore geometry several times during its first show.
 constexpr unsigned visibleBudget(bool explorer){return explorer?4u:1u;}
+constexpr std::uint64_t chromiumSettleMs=500;
+constexpr unsigned chromiumBudget=4;
+constexpr bool chromiumStartupAllowed(bool matched,unsigned corrections,std::uint64_t sinceVisible,bool mouseDown,bool minimized){
+    return matched&&corrections<chromiumBudget&&sinceVisible<=chromiumSettleMs&&!mouseDown&&!minimized;
+}
+constexpr bool chromiumFastRetry(std::wstring_view cls,bool mainWindow,bool retry,std::uint64_t interval,bool delayed,bool deferred){
+    return mainWindow&&cls==L"Chrome_WidgetWin_1"&&retry&&interval==100&&!delayed&&!deferred;
+}
 constexpr bool explorerStartupAllowed(bool matched,unsigned corrections,std::uint64_t sinceVisible,bool mouseDown,bool minimized){
     return matched&&corrections<visibleBudget(true)&&sinceVisible<=500&&!mouseDown&&!minimized;
 }

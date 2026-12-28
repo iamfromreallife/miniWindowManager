@@ -34,7 +34,11 @@ constexpr bool pickerClass(std::wstring_view cls) noexcept {
 }
 // No wait on the GUI thread. Unmatched-window probes retry for a short time.
 inline constexpr std::uint64_t titleGraceMs=240;
-constexpr bool waitForTitle(int pendingRank,Selectors current,std::uint64_t age) noexcept {
+constexpr bool waitForTitle(int pendingRank,Selectors current,std::uint64_t age,
+                            bool browserTitleKnown=false) noexcept {
+    // A scoped, positive Chromium title already identifies the window. An
+    // unrelated app's more specific caption may never appear on this HWND.
+    if(browserTitleKnown&&current.title&&(current.cls||current.program))return false;
     return age<titleGraceMs&&pendingRank>current.rank()&&current.title!=1;
 }
 }

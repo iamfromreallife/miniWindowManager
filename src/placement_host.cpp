@@ -13,6 +13,23 @@ PTP_TIMER heartbeatTimer{};
 HANDLE mapping{}, traceMapping{}, firstMapping{};
 FirstTable* firstTable{};
 std::vector<size_t> firstRuleIndices;
+// The mapping is valid for one published rule order. Keep no owner buffer
+// for profiles without first-window limits, and only one row per limit.
+struct LimitIndex {
+ std::vector<unsigned> nativeToRow,limitedRows;
+ std::vector<FirstOwners> owners;
+ void rebuild(const Snapshot& snapshot,size_t ruleCount){
+  LimitIndex next;
+  for(unsigned i=0;i<snapshot.count;++i){
+   if(!snapshot.rules[i].firstLimit||firstRuleIndices[i]>=ruleCount)continue;
+   if(next.nativeToRow.empty())next.nativeToRow.resize(ruleCount,capacity);
+   next.nativeToRow[firstRuleIndices[i]]=static_cast<unsigned>(next.limitedRows.size());
+   next.limitedRows.push_back(i);
+  }
+  next.owners.resize(next.limitedRows.size());
+  *this=std::move(next);
+ }
+} limits;
 size_t firstProfile=SIZE_MAX;
 struct SeenClaim { LONG64 value{}; ULONGLONG since{}; };
 SeenClaim seenClaims[capacity][firstCapacity]{}; Snapshot* snap{}; Trace* trace{}; HMODULE dll{}; HHOOK hook{}, messageHook{}; bool attempted=false,releasePending=false;
@@ -134,9 +151,9 @@ void publishExplorerSavedPosition(const std::vector<Rule>& rows){
  explorerSavedPosition.stop();
 }
 }
-void publishPrePlacement(Engine& en) try {
+void publishPrePlacement(Engine& en,RuleRefresh refresh) try {
  // The host uses this order and compiled cache even when instant placement is disabled.
- if(en.config){en.matchOrder=matching::priorityOrder(en.profile().rules);en.compileActiveRules();}
+ if(en.config&&(refresh==RuleRefresh::All||en.compiledRules.size()!=en.profile().rules.size()))en.compileActiveRules();
  if(en.displayHold){stopSavedPositions();explorerSavedPosition.stop();stopHeartbeat();clearFirst();if(snap&&snap->count){begin();snap->count=0;++snap->revision;setHeartbeat(snap,0);end();}return;}
  if(!en.host||!en.config||en.readOnly||!en.enabled||!num(en.config->options,"prePlacement",1)||!num(en.profile().options,"bGenEnabled",1)){disable();return;}
  if(releasePending&&!disable()){en.note(L"Placement hook cleanup pending; using WinEvent fallback");return;}
@@ -144,17 +161,22 @@ void publishPrePlacement(Engine& en) try {
  if(!firstTable){firstMapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(FirstTable),firstName);if(firstMapping){if(GetLastError()==ERROR_ALREADY_EXISTS){CloseHandle(firstMapping);firstMapping=nullptr;}else{firstTable=static_cast<FirstTable*>(MapViewOfFile(firstMapping,FILE_MAP_WRITE,0,0,sizeof(FirstTable)));if(!firstTable){CloseHandle(firstMapping);firstMapping=nullptr;}}}}
  std::vector<size_t> rowIndices;rowIndices.reserve(std::min<size_t>(capacity,en.profile().rules.size()));
  std::vector<Rule> rows;rows.reserve(std::min<size_t>(capacity,en.profile().rules.size()));const DWORD dpiSafe=displaysUniform96()?1:0;unsigned eligibleCount=0;
- for(const auto& ranked:en.matchOrder){const auto& f=en.profile().rules[ranked.index];if(!canRunRule(f)||get(f,"item","00")!="00"||(get(f,"mwmDeskImport")=="1"&&(!deskRuleHasSelector(f)||!deskRuleHasPlacement(f))))continue;if(rows.size()>=capacity)break;Rule r{};bool imported=get(f,"mwmImported")=="1";
+ for(const auto& ranked:en.matchOrder){
+  const auto& compiled=en.compiledRules[ranked.index];
+  if(!compiled.runnable)continue;
+  if(rows.size()>=capacity)break;
+  const auto& f=en.profile().rules[ranked.index];
+  Rule r{};const bool imported=compiled.imported;
   predicate(r.title,f,"caption",imported,r.pendingConditions);predicate(r.cls,f,"wndclss",imported,r.pendingConditions);predicate(r.program,f,"program",imported,r.pendingConditions);
-  r.desktopTarget=num(f,"desktopto")&&num(f,"desktoptomode")<=1?desktopIndex(get(f,"desktop")):-1;
+  r.desktopTarget=compiled.desktopto&&compiled.desktoptomode<=1?desktopIndex(get(f,"desktop")):-1;
   // Publish only early-safe actions. The full rule remains in the host for
   // visible-window processing, including its original size and window state.
-  const bool deferSize=startup::deferNativeStartupSize({},num(f,"mwmDeferStartupSize")!=0);
-  r.maximize=!deferSize&&num(f,"stateto")&&num(f,"state",-1)==2&&(!imported||!num(f,"statetomode"));
+  const bool deferSize=startup::deferNativeStartupSize({},compiled.deferStartupSize);
+  r.maximize=!deferSize&&compiled.stateto&&compiled.state==2&&(!imported||!compiled.statetomode);
   r.priority=ranked.fields.rank();
-  if(num(f,"imatchvdesk"))r.pendingConditions|=DesktopData;
-  if(num(f,"tdelay"))r.pendingConditions|=DelayData;
-  const int moveMode=num(f,"movetomode");
+  if(compiled.matchVDesk)r.pendingConditions|=DesktopData;
+  if(compiled.hasDelay)r.pendingConditions|=DelayData;
+  const int moveMode=compiled.movetomode;
   const bool supportedMoveMode=moveMode==0||(!imported&&(moveMode==1||moveMode==2||moveMode==4));
   // Resolve explicit monitor bounds immediately when online so monitor-bound
   // rules get zero-flicker pre-creation placement; defer only when offline.
@@ -165,15 +187,15 @@ void publishPrePlacement(Engine& en) try {
     r.displayWork={disp->workX,disp->workY,disp->workRight,disp->workBottom};
    }else r.pendingConditions|=PlacementData;
   }
-  if(num(f,"moveto")&&num(f,"offmode"))r.pendingConditions|=PlacementData;
-  r.matchState=num(f,"matchstate")?num(f,"matchstatemode"):-1;
-  if(num(f,"ignifex"))r.firstLimit=std::max(1,num(f,"ignifexnum",1));
+  if(compiled.moveto&&compiled.offmode)r.pendingConditions|=PlacementData;
+  r.matchState=compiled.matchState?static_cast<int>(compiled.matchStateMode):-1;
+  if(compiled.hasLimit)r.firstLimit=static_cast<int>(compiled.limitCount);
   if(!r.title.mode&&!r.cls.mode&&!r.program.mode)r.pendingConditions|=PredicateData;
-  if((num(f,"moveto")&&!supportedMoveMode)||(num(f,"sizeto")&&(num(f,"sizetomode")>1||(imported&&num(f,"sizetomode")!=0))))r.pendingConditions|=PlacementData;
+  if((compiled.moveto&&!supportedMoveMode)||(compiled.sizeto&&(compiled.sizetomode>1||(imported&&compiled.sizetomode!=0))))r.pendingConditions|=PlacementData;
   r.moveMode=moveMode;
-  r.move=num(f,"moveto")&&supportedMoveMode;
-  r.size=!deferSize&&num(f,"sizeto")&&(num(f,"sizetomode")==0||(!imported&&num(f,"sizetomode")==1));
-  r.keepOnScreen=num(f,"moveto")&&num(f,"keeponscreen");
+  r.move=compiled.moveto&&supportedMoveMode;
+  r.size=!deferSize&&compiled.sizeto&&(compiled.sizetomode==0||(!imported&&compiled.sizetomode==1));
+  r.keepOnScreen=compiled.moveto&&compiled.keeponscreen;
   r.x=num(f,"x",r.moveMode==2?0:INT_MAX);r.y=num(f,"y",r.moveMode==2?0:INT_MAX);r.w=num(f,"w",INT_MAX);r.h=num(f,"h",INT_MAX);
   if((r.move&&(r.x< -100000||r.x>100000||r.y< -100000||r.y>100000))||(r.size&&(r.w<64||r.w>32768||r.h<40||r.h>32768)))r.pendingConditions|=PlacementData;
   if(r.move||r.size||r.desktopTarget>=0||r.maximize)++eligibleCount;
@@ -193,6 +215,7 @@ void publishPrePlacement(Engine& en) try {
  const bool changed=snap->excludeTrayMenus!=static_cast<DWORD>(excludeTrayMenus)||snap->excludedCount!=excludedCount||std::memcmp(snap->excluded,excluded,sizeof excluded)!=0||firstProfile!=en.active||firstRuleIndices!=rowIndices||snap->uniform96!=dpiSafe||snap->count!=static_cast<DWORD>(rows.size())||std::memcmp(snap->rules,rows.data(),rows.size()*sizeof(Rule))!=0;
  if(changed){clearFirst();begin();++snap->revision;snap->excludeTrayMenus=excludeTrayMenus?1u:0u;snap->excludedCount=excludedCount;std::memcpy(snap->excluded,excluded,sizeof excluded);snap->uniform96=dpiSafe;snap->count=static_cast<DWORD>(rows.size());std::copy(rows.begin(),rows.end(),snap->rules);setHeartbeat(snap,heartbeatClock());end();}else setHeartbeat(snap,heartbeatClock());
  firstRuleIndices=std::move(rowIndices);firstProfile=en.active;
+ if(changed)limits.rebuild(*snap,en.profile().rules.size());
  if(firstTable&&(changed||firstTable->version!=magic||firstTable->revision!=snap->revision)){
   beginFirst();firstTable->ready=0;firstTable->version=magic;firstTable->owner=snap->owner;firstTable->revision=snap->revision;firstTable->count=snap->count;
   for(unsigned i=0;i<capacity;++i){firstTable->rows[i].owners={};for(unsigned j=0;j<firstCapacity;++j){InterlockedExchange64(&firstTable->rows[i].claims[j],0);seenClaims[i][j]={};}}endFirst();
@@ -208,45 +231,60 @@ void publishPrePlacement(Engine& en) try {
 }
 catch(const std::exception&){disable();en.note(L"Pre-creation snapshot unavailable; using WinEvent fallback");}
 void invalidateFirstOwnership(){clearFirst();}
-startup::FirstAdmission tryFirstOwnership(const Engine& en,size_t nativeIndex,HWND h){
+startup::FirstAdmission tryFirstOwnership(const Engine& en,size_t nativeIndex,HWND h,bool reserve){
  using A=startup::FirstAdmission;
  if(!firstTable||!snap||firstProfile!=en.active||!firstTable->ready)return A::Uncertain;
- auto it=std::find(firstRuleIndices.begin(),firstRuleIndices.end(),nativeIndex);if(it==firstRuleIndices.end())return A::Uncertain;
- auto i=static_cast<unsigned>(it-firstRuleIndices.begin());if(i>=snap->count||!snap->rules[i].firstLimit)return A::Uncertain;
- return admitFirst(firstTable,snap,h,i,static_cast<unsigned>(snap->rules[i].firstLimit));
+ if(nativeIndex>=limits.nativeToRow.size())return A::Uncertain;
+ const auto slot=limits.nativeToRow[nativeIndex];
+ if(slot>=limits.limitedRows.size())return A::Uncertain;
+ const auto i=limits.limitedRows[slot];
+ if(i>=snap->count||!snap->rules[i].firstLimit)return A::Uncertain;
+ return admitFirst(firstTable,snap,h,i,static_cast<unsigned>(snap->rules[i].firstLimit),reserve);
 }
 void syncFirstOwnership(const Engine& en,bool complete){
  if(!firstTable||(!complete&&!firstTable->ready)||!snap||!snap->count||!en.enabled||en.readOnly||firstProfile!=en.active||firstTable->revision!=snap->revision||firstRuleIndices.size()!=snap->count)return;
  // The snapshot is ranked. Its row numbers are independent of profile indices.
- const auto ruleCount=en.profile().rules.size();
- std::vector<unsigned> nativeToRow(ruleCount,capacity);
- bool any=false;
- for(unsigned i=0;i<snap->count;++i){
-  if(snap->rules[i].firstLimit&&firstRuleIndices[i]<ruleCount){
-   nativeToRow[firstRuleIndices[i]]=i;
-   any=true;
-  }
- }
- if(!any)return;
- std::vector<FirstOwners> owners(snap->count);
+ if(limits.limitedRows.empty())return;
+ auto& owners=limits.owners;
+ std::fill(owners.begin(),owners.end(),FirstOwners{});
  for(const auto& [h,t]:en.track){
-  if(t.rule>=ruleCount)continue;
-  const unsigned i=nativeToRow[t.rule];
-  if(i>=snap->count||!IsWindowVisible(h))continue;
+  if(t.rule>=limits.nativeToRow.size())continue;
+  const unsigned i=limits.nativeToRow[t.rule];
+  if(i>=owners.size()||!IsWindowVisible(h))continue;
   DWORD pid=0;if(!GetWindowThreadProcessId(h,&pid)||pid!=t.pid)continue;
   auto& row=owners[i];if(row.count>=firstCapacity){row.overflow=1;continue;}row.windows[row.count++]={windowKey(h),pid};
  }
  // Stabilize the row order to avoid publishing identical assignments again.
  for(auto& row:owners)if(row.count>1)std::sort(row.windows,row.windows+row.count,[](const FirstOwner& a,const FirstOwner& b){return a.hwnd<b.hwnd;});
- bool changed=!firstTable->ready;for(unsigned i=0;i<snap->count&&!changed;++i)changed=std::memcmp(&owners[i],&firstTable->rows[i].owners,sizeof(FirstOwners))!=0;
- if(changed){beginFirst();for(unsigned i=0;i<snap->count;++i)firstTable->rows[i].owners=owners[i];firstTable->ready=1;endFirst();}
+ bool changed=!firstTable->ready;
+ for(size_t i=0;i<owners.size()&&!changed;++i)
+  changed=std::memcmp(&owners[i],&firstTable->rows[limits.limitedRows[i]].owners,sizeof(FirstOwners))!=0;
+ if(changed){
+  beginFirst();
+  for(size_t i=0;i<owners.size();++i)firstTable->rows[limits.limitedRows[i]].owners=owners[i];
+  firstTable->ready=1;endFirst();
+ }
  // Publish real owners before dropping their provisional claims. Unmatched
  // hidden windows retain their claim for at most a bounded startup interval.
- const auto now=GetTickCount64();for(unsigned i=0;i<snap->count;++i){if(!snap->rules[i].firstLimit)continue;for(unsigned j=0;j<std::min(firstCapacity,static_cast<unsigned>(snap->rules[i].firstLimit));++j){auto slot=&firstTable->rows[i].claims[j];auto value=readClaim(slot);auto& seen=seenClaims[i][j];if(!value){seen={};continue;}if(seen.value!=value)seen={value,now};
-  auto h=keyWindow(claimKey(value));bool drop=claimRevision(value)!=snap->revision||!GetWindowThreadProcessId(h,nullptr)||now-seen.since>8000;
-  if(!drop&&IsWindowVisible(h)){auto it=en.track.find(h);if(it!=en.track.end()&&it->second.rule!=SIZE_MAX){DWORD pid=0;GetWindowThreadProcessId(h,&pid);drop=pid==it->second.pid;}}
-  if(drop&&exchangeClaim(slot,value,0))seen={};
- }}
+ const auto now=GetTickCount64();
+ for(const unsigned i:limits.limitedRows){
+  for(unsigned j=0;j<std::min(firstCapacity,static_cast<unsigned>(snap->rules[i].firstLimit));++j){
+   auto slot=&firstTable->rows[i].claims[j];
+   const auto value=readClaim(slot);
+   auto& seen=seenClaims[i][j];
+   if(!value){seen={};continue;}
+   if(seen.value!=value)seen={value,now};
+   auto h=keyWindow(claimKey(value));
+   bool drop=claimRevision(value)!=snap->revision||!GetWindowThreadProcessId(h,nullptr)||now-seen.since>8000;
+   if(!drop&&IsWindowVisible(h)){
+    auto it=en.track.find(h);
+    if(it!=en.track.end()&&it->second.rule!=SIZE_MAX){
+     DWORD pid=0;GetWindowThreadProcessId(h,&pid);drop=pid==it->second.pid;
+    }
+   }
+   if(drop&&exchangeClaim(slot,value,0))seen={};
+  }
+ }
 }
 void heartbeatPrePlacement(){
  if(!snap||!hook||releasePending||!snap->count)return;

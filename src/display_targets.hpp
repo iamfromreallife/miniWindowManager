@@ -143,7 +143,9 @@ inline bool rememberDisplayPosition(Fields& r,int x,int y){
   if(!display||x<display->x||x>=display->right||y<display->y||y>=display->bottom)return false;
   x-=display->x;y-=display->y;
  }
- r["x"]=std::to_string(x);r["y"]=std::to_string(y);return true;
+ const auto sx=std::to_string(x),sy=std::to_string(y);
+ if(get(r,"x")==sx&&get(r,"y")==sy)return false;
+ r["x"]=sx;r["y"]=sy;return true;
 }
 // Captures stay in global coordinates for legacy/automatic rules, and use
 // the actual monitor identity and local coordinates for explicitly bound rules.

@@ -52,6 +52,15 @@ if(WIN32 AND MSVC)
   add_test(NAME saved_position_learning COMMAND saved_position_test)
   set_tests_properties(saved_position_learning PROPERTIES TIMEOUT 10)
 
+  add_executable(engine_test tests/engine_test.cpp src/windows.cpp src/placement_host.cpp
+                 src/virtual_desktop.cpp src/saved_position.cpp src/localization.cpp)
+  target_compile_definitions(engine_test PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
+  target_compile_options(engine_test PRIVATE /utf-8 /W4 /UNDEBUG)
+  set_property(TARGET engine_test PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  target_link_libraries(engine_test PRIVATE mwm_core user32 gdi32 advapi32 shell32 ole32 uuid dwmapi comctl32 oleaut32)
+  add_test(NAME engine_regression COMMAND engine_test)
+  set_tests_properties(engine_regression PROPERTIES TIMEOUT 15 RUN_SERIAL TRUE)
+
   set_property(TARGET mwm_core PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   add_executable(miniWindowManager WIN32 src/main.cpp src/windows.cpp src/virtual_desktop.cpp src/placement_host.cpp src/saved_position.cpp src/rule_editor.cpp src/rule_icons.cpp src/ui_theme.cpp src/localization.cpp src/windows_startup.cpp resources/app.rc)
   add_dependencies(miniWindowManager miniWindowManagerHook)

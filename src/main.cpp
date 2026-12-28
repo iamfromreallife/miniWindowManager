@@ -47,7 +47,7 @@ constexpr UINT flashInterval=160;
 LRESULT CALLBACK profileEditProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 LRESULT CALLBACK ruleRenameProc(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
 constexpr int IDC_PROFILE_MORE=206, PROFILE_FIRST=1000, PROFILE_LIMIT=60000;
-constexpr wchar_t appVersion[]=L"v0.2";
+constexpr wchar_t appVersion[]=L"v0.2.0.1";
 
 HWND screenCaptureHost{};
 bool printScreenHeld=false;

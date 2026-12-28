@@ -94,11 +94,12 @@ bool windowOnCurrentDesktop(HWND);
 HRESULT placeVirtualDesktop(HWND,int);
 bool maximizeBackgroundWindow(HWND);
 struct Engine;
-void publishPrePlacement(Engine&);
+enum class RuleRefresh { All, LearnedValuesApplied };
+void publishPrePlacement(Engine&,RuleRefresh=RuleRefresh::All);
 void heartbeatPrePlacement();
 void invalidateFirstOwnership();
 void syncFirstOwnership(const Engine&,bool complete=true);
-startup::FirstAdmission tryFirstOwnership(const Engine&,size_t,HWND);
+startup::FirstAdmission tryFirstOwnership(const Engine&,size_t,HWND,bool reserve=true);
 void stopPrePlacement();
 void publishSavedPositions(const Engine&);
 void stopSavedPositions();
@@ -118,7 +119,8 @@ Fields capture(const WindowInfo&);
 struct Engine {
  HWND host{}; Config* config{}; size_t active{}; bool enabled=true,readOnly=false,displayHold=false,displayExecutePending=false; std::vector<HWINEVENTHOOK> hooks;
  enum class Visibility { Visible, Hidden, Reopening };
- struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{},watchTitleUntil{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{}; bool displayRecoverySkip{},displayRestorePending{};std::wstring matchedTitle; std::optional<matching::Role> cachedRole;};
+ struct Track{DWORD pid{};uint64_t born{};size_t rule=SIZE_MAX;ULONGLONG applied{},first{};std::wstring title; ULONGLONG retryDue{}; unsigned retries{}; bool desktopPending{}; ULONGLONG desktopDue{}; unsigned desktopAttempts{}; int observedDesktop=-1; ULONGLONG nextMatchProbe{},lastFastCorrection{},watchTitleUntil{};
+  ULONGLONG browserUntil{};unsigned browserChecks{}; bool restoredByUser{}; RECT lastRequested{}; UINT lastRequestFlags{}; ULONGLONG requestAt{}; Visibility visibility=Visibility::Visible; size_t slot{}; bool displayRecoverySkip{},displayRestorePending{};std::wstring matchedTitle; std::optional<matching::Role> cachedRole;};
  struct CompiledRule {
   bool runnable{},validRecord{},imported{},deskImport{};
   matching::Selectors selectors;
@@ -154,7 +156,10 @@ struct Engine {
  recovery::GeometryPasses displayRecovery;
  void beginDisplayRecovery(bool skipImmediate=false);void reapplyDisplayGeometry();bool recoverGeometry(HWND,Track&,const WindowInfo&,bool* movedOrPending=nullptr);
  std::deque<std::wstring> log; std::set<HWND> pending,moveEnded,destroyed,early,shown,displayWaiting,manualMoves; ULONGLONG nextDisplayRetry{},nextLifecycleDesktopPoll{};bool dispatching=false,posted=false,executeQueued=false,executeQueuedForce=false,batchSyncDeferred=false,firstOwnershipDirty=false; ULONGLONG nextReconcile{}; UINT timerIntervalMs=80;
- void compileActiveRules();void adjustTimer(ULONGLONG now);bool hasActiveFastWork(ULONGLONG now) const;
+ void compileActiveRules();void adjustTimer(ULONGLONG now);UINT nextWorkInterval(ULONGLONG now) const;
+ void refreshLearnedRule(size_t index);
+ void persistLearnedValues();
+ void enqueueConfig();
  bool minimizeProtected(HWND) const;void cancelStartup(HWND);void note(std::wstring); Profile& profile(); const Profile& profile() const; void start(HWND,Config*);void stop();void queue(HWND,DWORD);void wake();void earlyPlace(HWND,bool* maximize=nullptr);void tick();void execute(bool force);void process(HWND,bool force=false);bool apply(const Fields&,const WindowInfo&,bool lockOnly,bool retry=false,bool beforeShow=false,bool geometryOnly=false);void restoreStyles();void refreshCompatibilityExclusions();void reset();void switchProfile(size_t);void remember(HWND);void updateLayout();bool persist();void persistAsync();
 };
 }

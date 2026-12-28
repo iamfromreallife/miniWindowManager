@@ -57,6 +57,12 @@ int main(){
     assert(waitForTitle(selectors(specific).rank(),selectors(general),0));
     assert(!waitForTitle(selectors(specific).rank(),selectors(general),titleGraceMs));
     assert(!waitForTitle(selectors(specific).rank(),selectors(specific),0));
+    constexpr int exactRank=Selectors{1,1,1}.rank();
+    static_assert(waitForTitle(exactRank,{2,1,0},0));
+    static_assert(!waitForTitle(exactRank,{2,1,0},0,true));
+    static_assert(!waitForTitle(exactRank,{2,1,1},0,true));
+    static_assert(waitForTitle(exactRank,{0,1,1},0,true));
+    static_assert(waitForTitle(exactRank,{2,0,0},0,true));
     // A selector with a title still being populated must outrank the general
     // rule when it becomes available, regardless of the storage order.
     for(int reverse=0;reverse<2;++reverse){

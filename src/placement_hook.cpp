@@ -97,15 +97,18 @@ bool configuredBypass(){
  return excluded;
 }
 struct Recent {
- HWND hwnd;
  ULONGLONG time,visibleSince,maximizedAt;
- unsigned corrections,visibleCorrections;
- bool created,subclassAttempted,browser,explorer,waitingFirst;
+ HWND hwnd;
+ GUID desktopRequested;
  unsigned matchedRule,candidateRule;
  DWORD revision,owner;
- GUID desktopRequested;
- bool desktopRequestFinished,desktopShowChecked,desktopLocal;
+ // Per-thread startup history. Counters stop at the correction budget.
+ unsigned short corrections,visibleCorrections;
+ bool created:1,subclassAttempted:1,browser:1,explorer:1,waitingFirst:1;
+ bool desktopRequestFinished:1,desktopShowChecked:1,desktopLocal:1;
+ bool mainBrowser:1;
 };
+static_assert(sizeof(Recent)<=72);
 thread_local Recent recent[128]{};
 thread_local unsigned cursor=0;
 thread_local HWND hiddenWindows[128]{};
@@ -173,12 +176,12 @@ Result pendingResult(int mask){
 // No EnumWindows, foreign process opens or caption scans on the admission path.
 // All applications consult the same host-published assignment table. Atomic
 // reservations prevent two concurrent creations from both taking the last slot.
-mwm::startup::FirstAdmission firstWindowAdmission(HWND h,const Snapshot* snap,unsigned index,unsigned limit){
+mwm::startup::FirstAdmission firstWindowAdmission(HWND h,const Snapshot* snap,unsigned index,unsigned limit,bool reserve=true){
  using A=mwm::startup::FirstAdmission;
  if(!limit||limit>firstCapacity)return A::Uncertain;
  HANDLE map=OpenFileMappingW(FILE_MAP_WRITE,FALSE,firstName);if(!map)return A::Uncertain;
  auto table=static_cast<FirstTable*>(MapViewOfFile(map,FILE_MAP_WRITE,0,0,sizeof(FirstTable)));
- auto result=admitFirst(table,snap,h,index,limit);
+ auto result=admitFirst(table,snap,h,index,limit,reserve);
  if(table)UnmapViewOfFile(table);CloseHandle(map);return result;
 }
 bool shellClass(const wchar_t* s){return !lstrcmpiW(s,L"Progman")||!lstrcmpiW(s,L"WorkerW")||!lstrcmpiW(s,L"Shell_TrayWnd")||!lstrcmpiW(s,L"Shell_SecondaryTrayWnd")||!lstrcmpiW(s,L"Windows.UI.Core.CoreWindow")||!lstrcmpiW(s,L"XamlExplorerHostIslandWindow");}
@@ -218,6 +221,10 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
  const auto role=pathKnown&&mwm::matching::pickerProcess(path)?mwm::matching::Role::Picker:
      mwm::matching::windowRole(hw,cls,cs->dwExStyle,late?nullptr:cs->hwndParent);
  const bool deferSize=mwm::startup::deferNativeStartupSize(cls)||role==mwm::matching::Role::Picker;
+ const bool browser=role==mwm::matching::Role::Main&&!lstrcmpiW(cls,L"Chrome_WidgetWin_1");
+ const auto history=late&&browser?pendingEntry(hw,true):nullptr;
+ const auto age=history&&sameStartupRules(snap,*history)?GetTickCount64()-history->time:0ULL;
+ bool allowPreview=browser&&!geometryOnly;
  int pendingRank=0;
  auto context=GetThreadDpiAwarenessContext();if(GetAwarenessFromDpiAwarenessContext(context)!=DPI_AWARENESS_PER_MONITOR_AWARE&&!snap->uniform96)return DpiUnsafe;
  // If the caption is temporarily unavailable, reuse ONLY the rule already
@@ -252,17 +259,30 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
   const auto positive=[](const Predicate& p){return p.negate||!p.value[0]?0:p.mode;};
   const mwm::matching::Selectors fields{positive(r.title),positive(r.cls),positive(r.program)};
   if(!fields.accepts(role))continue;
-  // Rows arrive in the host's stable priority order. Never claim a startup
-  // slot for a fallback while a more specific title is still provisional.
-  if(!a){
-   if(fields.mayGainTitle(!titleKnown)&&r.matchState<=0)pendingRank=std::max(pendingRank,r.priority);
+  // An occupied title rule cannot delay a new Chromium window. Inspect the
+  // shared table without reserving any slots for hypothetical matches.
+  if(!a||(a<0&&browser&&fields.title&&b>0&&c>0)){
+   if(fields.mayGainTitle(!titleKnown)&&r.matchState<=0){
+    if(browser&&r.firstLimit){
+     const auto admission=firstWindowAdmission(hw,snap,i,static_cast<unsigned>(r.firstLimit),false);
+     if(admission==mwm::startup::FirstAdmission::Blocked)continue;
+     if(admission==mwm::startup::FirstAdmission::Uncertain)allowPreview=false;
+    }
+    if(r.pendingConditions||(!r.move&&!r.size))allowPreview=false;
+    pendingRank=std::max(pendingRank,r.priority);
+   }
    continue;
   }
-  if(mwm::matching::waitForTitle(pendingRank,fields,0))return UnknownTitleOrPath;
+  const bool provisional=mwm::matching::waitForTitle(pendingRank,fields,age,
+      browser&&titleKnown&&a==1&&b==1&&c==1);
+  // Use only a confirmed generic rule's rectangle. Leave desktop, state
+  // and final rule selection pending until the title can be resolved.
+  if(provisional&&(!allowPreview||r.title.mode||(!fields.cls&&!fields.program)||
+     r.matchState>=0||(!r.move&&!r.size)))return UnknownTitleOrPath;
   // Layout-sensitive windows require their own original dimensions.
   // Leave resizing to the host's normal post-show SetWindowPos / WM_SIZE.
   const bool resize=r.size&&!deferSize;
-  const bool maximizeOnShow=r.maximize&&!deferSize;
+  const bool maximizeOnShow=!provisional&&r.maximize&&!deferSize;
   if(a<0||b<0||c<0)return UnknownTitleOrPath;if(r.matchState>=0&&r.matchState!=0)continue;
   // Even a nonempty WinUI caption can be provisional when a hidden main
   // window owns the broad negative rule. Wait for a positive dialog match
@@ -320,19 +340,25 @@ Result place(const Snapshot* snap,HWND hw,CREATESTRUCTW* cs,bool late,bool* expl
   MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
   if(r.firstLimit){auto decision=firstWindowAdmission(hw,snap,i,static_cast<unsigned>(r.firstLimit));
    if(decision!=mwm::startup::FirstAdmission::Allowed){
+    if(browser&&decision==mwm::startup::FirstAdmission::Blocked&&cached==capacity)continue;
+    if(provisional)return UnknownTitleOrPath;
     if(!late)remember(hw,capacity,snap->revision,snap->owner);
     if(auto e=pendingEntry(hw,true)){e->waitingFirst=true;e->candidateRule=i;e->revision=snap->revision;e->owner=snap->owner;}
     return decision==mwm::startup::FirstAdmission::Blocked?FirstLimitBlocked:FirstLimitUncertain;
    }
   }
   GUID desktopId{};
-  if(desktop&&r.desktopTarget>=0&&static_cast<unsigned>(r.desktopTarget)<desktopCapacity)
+  if(!provisional&&desktop&&r.desktopTarget>=0&&static_cast<unsigned>(r.desktopTarget)<desktopCapacity)
    desktopId=snap->desktopIds[r.desktopTarget];
   MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
   if(desktop)*desktop=desktopId;
   if(maximize)*maximize=maximizeOnShow;
   bool changed=(r.move&&(cs->x!=x||cs->y!=y))||(resize&&(cs->cx!=w||cs->cy!=h));
-  if(r.move){cs->x=x;cs->y=y;}if(resize){cs->cx=w;cs->cy=h;}if(!late)remember(hw,i,snap->revision,snap->owner);else if(auto e=pendingEntry(hw,true)){e->matchedRule=i;e->candidateRule=capacity;e->waitingFirst=false;e->revision=snap->revision;e->owner=snap->owner;}return changed?Applied:AlreadyCorrect;
+  if(r.move){cs->x=x;cs->y=y;}
+  if(resize){cs->cx=w;cs->cy=h;}
+  if(!late)remember(hw,provisional?capacity:i,snap->revision,snap->owner);
+  else if(!provisional)if(auto e=pendingEntry(hw,true)){e->matchedRule=i;e->candidateRule=capacity;e->waitingFirst=false;e->revision=snap->revision;e->owner=snap->owner;}
+  return changed?Applied:AlreadyCorrect;
  }
  MemoryBarrier();if(snap->seq!=seq)return StaleSnapshot;
  return NoMatch;
@@ -541,8 +567,8 @@ LRESULT CALLBACK ExplorerStartupProc(HWND h,UINT msg,WPARAM wp,LPARAM lp,UINT_PT
  if(!detach&&(msg==WM_NULL||msg==WM_SHOWWINDOW))detach=!snapshotMatches(entry,true);
  if(detach)removeExplorerSubclass(h,id,ref);
  Result beforeShow=Ineligible;
- if(!detach&&!correcting&&entry->explorer&&!IsWindowVisible(h)&&msg==WM_WINDOWPOSCHANGING&&isShowProposal(h,lp)){
-  // Explorer can use the proposed position to prepare its opening transition.
+ if(!detach&&!correcting&&(entry->explorer||entry->mainBrowser)&&msg==WM_WINDOWPOSCHANGING&&!IsWindowVisible(h)&&isShowProposal(h,lp)){
+  // Explorer and Chromium can use the proposed position to prepare its opening transition.
   // Give its window procedure the target rectangle as well as fixing the commit.
   beforeShow=editProposedGeometry(h,lp,*entry,false);
  }
@@ -591,11 +617,17 @@ Result correctStartup(HWND h,bool* explorer,bool lateCaption,bool allowVisible,b
  if(visible&&!reopening){
   auto now=GetTickCount64();if(!initial->visibleSince)initial->visibleSince=now;
   // The already matched window may be repositioned immediately after show.
-  // Only the initial visible transition is eligible. A previously unmatched
-  // PWA gets a single chance on a late caption, within the absolute timeout.
-  bool mouseDown=GetAsyncKeyState(VK_LBUTTON)<0||GetAsyncKeyState(VK_RBUTTON)<0;
-  bool allowed=(initial->browser&&mwm::startup::browserLateCaptionAllowed(lateCaption,initial->visibleCorrections,mouseDown,IsIconic(h)!=FALSE))||(*explorer?mwm::startup::explorerStartupAllowed(initial->matchedRule!=capacity,initial->visibleCorrections,now-initial->visibleSince,mouseDown,IsIconic(h)!=FALSE):mwm::startup::allowVisibleCorrection(initial->matchedRule!=capacity,lateCaption,initial->visibleCorrections,now-initial->visibleSince,mouseDown,IsIconic(h)!=FALSE));
-  if(!allowed||(initial->browser&&!lateCaption&&initial->visibleCorrections))return Ineligible;
+  // Late PWA captions keep their own allowance beyond the short geometry guard.
+  const bool mouseDown=GetAsyncKeyState(VK_LBUTTON)<0||GetAsyncKeyState(VK_RBUTTON)<0;
+  const bool minimized=IsIconic(h)!=FALSE,matched=initial->matchedRule!=capacity;
+  const auto elapsed=now-initial->visibleSince;
+  const auto count=initial->visibleCorrections;
+  bool allowed=initial->browser&&mwm::startup::browserLateCaptionAllowed(lateCaption,count,mouseDown,minimized);
+  if(initial->mainBrowser)allowed|=mwm::startup::chromiumStartupAllowed(matched,count,elapsed,mouseDown,minimized);
+  else if(*explorer)allowed|=mwm::startup::explorerStartupAllowed(matched,count,elapsed,mouseDown,minimized);
+  else if(!initial->browser||lateCaption||!count)
+   allowed|=mwm::startup::allowVisibleCorrection(matched,lateCaption,count,elapsed,mouseDown,minimized);
+  if(!allowed)return Ineligible;
  }
  RECT rect{};if(!GetWindowRect(h,&rect))return InvalidGeometry;
  if(rect.left< -100000||rect.left>100000||rect.top< -100000||rect.top>100000||rect.right< -100000||rect.right>132768||rect.bottom< -100000||rect.bottom>132768)return InvalidGeometry;
@@ -606,12 +638,13 @@ Result correctStartup(HWND h,bool* explorer,bool lateCaption,bool allowVisible,b
  auto snap=lease.get();if(!snap)return StaleSnapshot;
  Result result=StaleSnapshot;
  GUID desktop{};
- result=place(snap,h,&cs,true,explorer,checkDesktop&&!visible?&desktop:nullptr,nullptr,nullptr,nullptr,reopening);
+ result=place(snap,h,&cs,true,explorer,checkDesktop&&!visible?&desktop:nullptr,nullptr,
+              !reopening&&initial&&initial->mainBrowser?initial:nullptr,nullptr,reopening);
  if(result==AlreadyCorrect)requestStartupDesktop(h,desktop,firstShow);
  if(result!=Applied)return result;
  if(IsIconic(h)||(!visible&&IsWindowVisible(h)))return Ineligible;
  if(!reopening){
-  auto entry=pendingEntry(h,allowVisible);if(!entry||!entry->created||(!visible&&entry->corrections>=3)||(visible&&entry->visibleCorrections>=(entry->browser?3u:mwm::startup::visibleBudget(*explorer))))return Ineligible;
+  auto entry=pendingEntry(h,allowVisible);if(!entry||!entry->created||(!visible&&entry->corrections>=3)||(visible&&entry->visibleCorrections>=(entry->mainBrowser?mwm::startup::chromiumBudget:entry->browser?3u:mwm::startup::visibleBudget(*explorer))))return Ineligible;
   // Consume the attempt before calling into user32: it may reenter the hook.
   if(visible){++entry->visibleCorrections;if(!*explorer&&!entry->browser&&!hasSubclass(h)&&entry->matchedRule==capacity)forget(h);}else ++entry->corrections;
  }
@@ -687,11 +720,11 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementCbtProc(int code,WPAR
  // Keep the previous behavior for other apps. Explorer's temporary handler
  // is cancelled by WM_ENTERSIZEMOVE rather than programmatic moves.
  if(code==HCBT_MOVESIZE&&IsWindowVisible(h)&&!correcting){wchar_t cls[chars]{};if(!GetClassNameW(h,cls,chars)||lstrcmpiW(cls,L"CabinetWClass")){auto e=pendingEntry(h,true);if(!e||(!hasSubclass(h)&&e->matchedRule==capacity&&!e->waitingFirst&&!e->browser))forget(h);}}
- // Before activation, give an already matched Explorer window a chance to
+ // Before activation, give a matched Explorer or Chromium window a chance to
  // settle. No deferred callback or subclass survives this hook invocation.
  if(code==HCBT_ACTIVATE&&!correcting){DWORD pid=0;auto tid=GetWindowThreadProcessId(h,&pid);wchar_t cls[chars]{};
-  if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()&&GetClassNameW(h,cls,chars)&&!lstrcmpiW(cls,L"CabinetWClass")){
-   auto entry=pendingEntry(h,true);if(entry&&entry->created&&entry->matchedRule!=capacity&&(IsWindowVisible(h)||entry->corrections<3)){correcting=true;bool explorer=true;auto outcome=guardedCorrection(h,&explorer,false,true);correcting=false;report(outcome,explorer,4u);}
+  if(pid==GetCurrentProcessId()&&tid==GetCurrentThreadId()&&GetClassNameW(h,cls,chars)){
+   auto entry=pendingEntry(h,true);if(entry&&(entry->mainBrowser||!lstrcmpiW(cls,L"CabinetWClass"))&&entry->created&&entry->matchedRule!=capacity&&(IsWindowVisible(h)||entry->corrections<3)){correcting=true;bool explorer=true;auto outcome=guardedCorrection(h,&explorer,false,true);correcting=false;report(outcome,explorer,4u);}
   }
  }
  if(!correcting&&(code==HCBT_CREATEWND||code==HCBT_MOVESIZE)){DWORD pid=0;auto tid=GetWindowThreadProcessId(h,&pid);bool late=code==HCBT_MOVESIZE;
@@ -759,6 +792,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
      if(msg==WM_NCCREATE||msg==WM_CREATE){
       entry->created=true;
       entry->browser=chromiumClass(data->hwnd);entry->explorer=explorerClass(data->hwnd);
+      entry->mainBrowser=entry->browser&&!mwm::matching::isSecondaryWindow(data->hwnd);
       // Some apps show their top-level window inside WM_CREATE itself.
       attachExplorerSubclass(data->hwnd,entry);
       if(msg==WM_NCCREATE)return lastError.next(code,wp,lp);
@@ -775,7 +809,10 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK PlacementMessageProc(int code,
        if(entry->visibleCorrections<3){correcting=true;bool explorer=false;auto outcome=guardedCorrection(data->hwnd,&explorer,true,true);correcting=false;report(outcome,explorer,3u);if(auto matched=pendingEntry(data->hwnd,true))attachExplorerSubclass(data->hwnd,matched);}
        return lastError.next(code,wp,lp);
       }
-      if((!visible&&entry->corrections>=3)||(visible&&((!isExplorer&&entry->corrections>=3)||entry->visibleCorrections>=mwm::startup::visibleBudget(isExplorer))))return lastError.next(code,wp,lp);
+      if(visible&&entry->mainBrowser){
+       if(entry->visibleCorrections>=mwm::startup::chromiumBudget||
+          GetTickCount64()-entry->visibleSince>mwm::startup::chromiumSettleMs)return lastError.next(code,wp,lp);
+      }else if((!visible&&entry->corrections>=3)||(visible&&((!isExplorer&&entry->corrections>=3)||entry->visibleCorrections>=mwm::startup::visibleBudget(isExplorer))))return lastError.next(code,wp,lp);
       if(visible&&isExplorer&&GetTickCount64()-entry->visibleSince>500){if(!hasSubclass(data->hwnd))forget(data->hwnd);return lastError.next(code,wp,lp);}
       if(!visible||msg==WM_SETTEXT||msg==WM_WINDOWPOSCHANGED||msg==WM_SHOWWINDOW){
        if(!visible||entry->matchedRule!=capacity||msg==WM_SETTEXT){

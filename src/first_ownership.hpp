@@ -4,7 +4,8 @@
 namespace mwm::pre {
 // No desktop scan or foreign-process open. The only queried HWNDs are the
 // small list of actual owners and provisional claims for this one rule.
-inline startup::FirstAdmission admitFirst(FirstTable* table,const Snapshot* snap,HWND h,unsigned index,unsigned limit){
+// A possible future title match must never reserve a slot during the scan.
+inline startup::FirstAdmission admitFirst(FirstTable* table,const Snapshot* snap,HWND h,unsigned index,unsigned limit,bool reserve=true){
  using A=startup::FirstAdmission;
  if(!table||!snap||!limit||limit>firstCapacity)return A::Uncertain;
  A result=A::Uncertain;
@@ -27,7 +28,7 @@ inline startup::FirstAdmission admitFirst(FirstTable* table,const Snapshot* snap
    }
    MemoryBarrier();if(table->seq!=seq)continue;
    auto admission=mwm::startup::ownershipAdmission(n,claims,limit,selfOwned,selfClaimed,true);
-   if(admission!=A::Allowed||selfOwned||selfClaimed){result=admission;break;}
+   if(!reserve||admission!=A::Allowed||selfOwned||selfClaimed){result=admission;break;}
    if(empty<0)break;
    if(!exchangeClaim(&row.claims[empty],emptyValue,token))continue;
    MemoryBarrier();if(table->seq!=seq){exchangeClaim(&row.claims[empty],token,0);continue;}

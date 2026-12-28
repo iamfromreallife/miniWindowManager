@@ -122,8 +122,8 @@ struct Fixture {
    return;
   }
   dll=LoadLibraryW(dllPath);require(dll!=nullptr,"Hook DLL load failed");
-  auto cbtProc=reinterpret_cast<HOOKPROC>(GetProcAddress(dll,"PlacementCbtProc"));
-  auto messageProc=reinterpret_cast<HOOKPROC>(GetProcAddress(dll,"PlacementMessageProc"));
+  auto cbtProc=cbtExport(dll);
+  auto messageProc=messageExport(dll);
   require(cbtProc&&messageProc,"Hook exports unavailable");
   cbt=SetWindowsHookExW(WH_CBT,cbtProc,nullptr,GetCurrentThreadId());
   messages=SetWindowsHookExW(WH_CALLWNDPROCRET,messageProc,nullptr,GetCurrentThreadId());
@@ -506,6 +506,94 @@ int wmain(int argc,wchar_t** argv){
     MsgWaitForMultipleObjectsEx(0,nullptr,20,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
    }
    SetWindowTextW(w.hwnd,targetTitle);expectRect(w.hwnd,target);require(!w.cloaked,"Late browser title concealed the window");
+  }
+  fixture.publish();{
+   InterlockedIncrement(&fixture.snap->seq);
+   wcscpy_s(fixture.snap->rules[0].cls.value,L"Chrome_WidgetWin_1");
+   MemoryBarrier();InterlockedIncrement(&fixture.snap->seq);
+   Window w;create(w,targetTitle,false,L"Chrome_WidgetWin_1");
+   w.overrideProposal=true;
+   SetWindowPos(w.hwnd,nullptr,original.left,original.top,420,310,SWP_NOACTIVATE|SWP_NOZORDER|SWP_SHOWWINDOW);
+   require(EqualRect(&w.showProposal,&target),"Chromium saw the wrong first proposal");
+   expectRect(w.hwnd,target);
+   w.overrideProposal=false;
+   for(int i=0;i<3;++i){
+    SetWindowPos(w.hwnd,nullptr,original.left,original.top,420,310,SWP_NOACTIVATE|SWP_NOZORDER|SWP_NOSENDCHANGING);
+    expectRect(w.hwnd,target);
+   }
+   SendMessageW(w.hwnd,WM_ENTERSIZEMOVE,0,0);
+   SetWindowPos(w.hwnd,nullptr,original.left,original.top,420,310,SWP_NOACTIVATE|SWP_NOZORDER);
+   expectRect(w.hwnd,original);
+  }
+  // A nonmatching exact title must not stall an already matching PWA title.
+  // Check both the first visible frame and a caption arriving after show.
+  for(bool late:{false,true}){
+   fixture.publish();
+   auto& snap=*fixture.snap;
+   InterlockedIncrement(&snap.seq);
+   auto& exact=snap.rules[0];
+   wcscpy_s(exact.cls.value,L"Chrome_WidgetWin_1");
+   wcscpy_s(exact.title.value,L"Muse");exact.priority=26;
+   auto& partial=snap.rules[1];partial=exact;
+   wcscpy_s(partial.title.value,L"Messenger");partial.title.mode=2;partial.priority=25;
+   exact.x+=100;snap.count=2;
+   MemoryBarrier();InterlockedIncrement(&snap.seq);
+   Window w;create(w,late?L"":L"Messenger - Browser",false,L"Chrome_WidgetWin_1");
+   ShowWindow(w.hwnd,SW_SHOWNOACTIVATE);
+   if(late){
+    expectRect(w.hwnd,original);
+    SetWindowTextW(w.hwnd,L"Messenger - Browser");
+    expectRect(w.hwnd,target);
+   }else expectFirstShow(w);
+   SetWindowTextW(w.hwnd,L"Muse");
+   RECT expected=target;OffsetRect(&expected,100,0);
+   expectRect(w.hwnd,expected);
+  }
+  fixture.publish();{
+   auto& snap=*fixture.snap;
+   InterlockedIncrement(&snap.seq);
+   auto& exact=snap.rules[0];
+   wcscpy_s(exact.cls.value,L"Chrome_WidgetWin_1");exact.priority=26;
+   auto& partial=snap.rules[1];partial=exact;
+   wcscpy_s(partial.title.value,L"Private");partial.title.mode=2;partial.priority=25;
+   partial.maximize=1;partial.size=0;snap.count=2;
+   MemoryBarrier();InterlockedIncrement(&snap.seq);
+   Window w;create(w,L"Private Window",false,L"Chrome_WidgetWin_1");
+   ShowWindow(w.hwnd,SW_SHOWNORMAL);
+   require(IsZoomed(w.hwnd)&&w.firstVisibleMaximized,"Matching Chromium title did not maximize at first show");
+  }
+  // Chromium: a second window can use the general rectangle without taking
+  // a speculative title slot. A real late title can still override it.
+  for(bool occupied:{false,true}){
+   fixture.publish(true);
+   auto& snap=*fixture.snap;
+   InterlockedIncrement(&snap.seq);
+   auto& special=snap.rules[0];
+   wcscpy_s(special.cls.value,L"Chrome_WidgetWin_1");
+   special.priority=26;
+   auto& general=snap.rules[1];general=special;
+   general.title={};general.priority=9;
+   special.x+=100;
+   snap.count=2;
+   MemoryBarrier();InterlockedIncrement(&snap.seq);
+   auto& table=*fixture.first;
+   InterlockedIncrement(&table.seq);
+   table.count=2;table.ready=1;table.rows[1].owners={};
+   for(auto& slot:table.rows[1].claims)InterlockedExchange64(&slot,0);
+   MemoryBarrier();InterlockedIncrement(&table.seq);
+   Window existing;
+   if(occupied){
+    create(existing,targetTitle,false,L"Chrome_WidgetWin_1");
+    ShowWindow(existing.hwnd,SW_SHOWNOACTIVATE);
+   }
+   const auto before=readClaim(&table.rows[0].claims[0]);
+   require((before!=0)==occupied,"Unexpected initial title reservation");
+   Window w;create(w,L"",false,L"Chrome_WidgetWin_1");
+   ShowWindow(w.hwnd,SW_SHOWNOACTIVATE);expectFirstShow(w);
+   require(readClaim(&table.rows[0].claims[0])==before,"Pending title took a slot");
+   SetWindowTextW(w.hwnd,targetTitle);
+   RECT expected=target;if(!occupied)OffsetRect(&expected,100,0);
+   expectRect(w.hwnd,expected);
   }
   // Explicit-display and centered rules resolve natively in the pre-creation hook.
   fixture.publish();{
